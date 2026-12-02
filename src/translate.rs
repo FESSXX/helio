@@ -231,10 +231,13 @@ fn looks_like_json(text: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn parse_glossary_terms(input: &str) -> Vec<String> {
+/// Parse glossary entries and keep ONLY pairs whose source (or reverse) term actually appears
+/// in `source_text`, preventing unrelated preset terms from bloating prompts or leaking into output.
+fn parse_relevant_glossary_terms(input: &str, source_text: &str) -> Vec<String> {
     if input.trim().is_empty() {
         return Vec::new();
     }
+    let hay_lower = source_text.to_lowercase();
     let normalized = input.replace('，', ",");
     let mut pairs = Vec::new();
     for raw in normalized.split(',') {
@@ -242,22 +245,32 @@ fn parse_glossary_terms(input: &str) -> Vec<String> {
         if item.is_empty() {
             continue;
         }
-        let mut matched = false;
+        let mut matched_sep = false;
         for sep in ["->", "→", ":", "："] {
             if let Some((k, v)) = item.split_once(sep) {
-                pairs.push(format!("{}→{}", k.trim(), v.trim()));
-                matched = true;
+                let k = k.trim();
+                let v = v.trim();
+                if !k.is_empty() && !v.is_empty() {
+                    if hay_lower.contains(&k.to_lowercase()) {
+                        pairs.push(format!("{k}→{v}"));
+                    } else if hay_lower.contains(&v.to_lowercase()) {
+                        // Support bidirectional lookup (e.g. Chinese "零拷贝" -> English "zero-copy")
+                        pairs.push(format!("{v}→{k}"));
+                    }
+                }
+                matched_sep = true;
                 break;
             }
         }
-        if !matched {
+        if !matched_sep && hay_lower.contains(&item.to_lowercase()) {
             pairs.push(item.to_string());
         }
     }
     pairs
 }
 
-/// Faithfully mirrors `bilibili/Index-Translate/inference/llm/call_api.py::build_prompt`.
+/// Faithfully mirrors `bilibili/Index-Translate/inference/llm/call_api.py::build_prompt`,
+/// while filtering glossary pairs to only those actually present in `text`.
 pub fn build_prompt(
     text: &str,
     target_lang: LangCode,
@@ -270,7 +283,7 @@ pub fn build_prompt(
     let stripped = text.trim();
 
     let mut constraints = Vec::new();
-    let terms = parse_glossary_terms(glossary);
+    let terms = parse_relevant_glossary_terms(glossary, stripped);
     if !terms.is_empty() {
         constraints.push(format!("【硬性要求】专名/术语对照: {}", terms.join("、")));
     }
@@ -336,7 +349,16 @@ pub fn strip_think(raw: &str) -> String {
     } else {
         raw
     };
-    s.trim().strip_prefix("<think>").unwrap_or(s).trim().to_string()
+    let s = s.trim().strip_prefix("<think>").unwrap_or(s);
+    // Guard against translation models echoing the constraint block on very short inputs.
+    let s = s
+        .split("\n\n**Constraints:**")
+        .next()
+        .unwrap_or(s)
+        .split("\n\n【约束要求】")
+        .next()
+        .unwrap_or(s);
+    s.trim().to_string()
 }
 
 /// Reuse a single global `reqwest::Client` across all requests so HTTP/2 + TLS connections stay warm.
@@ -371,7 +393,8 @@ where
     F: FnMut(&str),
 {
     let client = make_client()?;
-    let has_constraints = !req.glossary.trim().is_empty() || !req.instruction.trim().is_empty();
+    let relevant_terms = parse_relevant_glossary_terms(&req.glossary, &req.text);
+    let has_constraints = !relevant_terms.is_empty() || !req.instruction.trim().is_empty();
     let model = req.model.resolve(&req.text, has_constraints, false);
     let prompt = build_prompt(
         &req.text,
@@ -814,6 +837,29 @@ mod tests {
         assert!(p.contains("【硬性要求】专名/术语对照: 碳纤维→carbon fiber、抗裂缝→crack resistance"));
         assert!(p.contains("【源文】"));
         assert!(p.contains("只输出译文"));
+
+        // Unrelated glossary terms must NOT be injected for short everyday words like "项目"
+        let clean = build_prompt(
+            "项目",
+            LangCode::En,
+            LangCode::Auto,
+            "",
+            "crate:crate, trait:trait, lifetime:生命周期, zero-copy:零拷贝",
+        );
+        assert!(!clean.contains("【约束要求】"));
+        assert!(!clean.contains("crate"));
+        assert!(clean.ends_with("\n\n项目"));
+
+        // Reverse-direction hit (Chinese term -> English term) should match cleanly
+        let rev = build_prompt(
+            "零拷贝内存池",
+            LangCode::En,
+            LangCode::Auto,
+            "",
+            "crate:crate, zero-copy:零拷贝",
+        );
+        assert!(rev.contains("零拷贝→zero-copy"));
+        assert!(!rev.contains("crate"));
     }
 
     #[test]
