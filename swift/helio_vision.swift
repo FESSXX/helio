@@ -162,6 +162,15 @@ func runRender(imagePath: String, overlaysPath: String, outPath: String) {
         exit(1)
     }
 
+    // Enable highest-quality antialiasing & font smoothing for razor-sharp Retina text rendering.
+    ctx.setShouldAntialias(true)
+    ctx.setAllowsAntialiasing(true)
+    ctx.setShouldSmoothFonts(true)
+    ctx.setAllowsFontSmoothing(true)
+    ctx.setShouldSubpixelPositionFonts(true)
+    ctx.setAllowsFontSubpixelPositioning(true)
+    ctx.interpolationQuality = .high
+
     // Draw original image first so we can sample its pixels accurately.
     ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
     let origPixels = rgba
