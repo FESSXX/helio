@@ -94,17 +94,12 @@ pub fn pos_badge_colors(pos: &str, dark: bool) -> (Color, Color) {
     }
 }
 
-/// Liquid Glass optical tokens (frosted sheet specular rim, crystal pills & diffused shadows).
-/// Actual behind-window real-time blur is rendered natively by macOS `NSVisualEffectView`.
+/// Sheet specular rim & diffused shadow tokens for the floating canvas aesthetic.
 #[derive(Debug, Clone, Copy)]
 pub struct GlassTokens {
     pub sheet_bg: Color,
     pub sheet_rim: Color,
     pub sheet_shadow: Color,
-    pub pill_bg: Color,
-    pub pill_hover: Color,
-    pub pill_rim: Color,
-    pub pill_shadow: Color,
 }
 
 pub fn glass_tokens(palette: PaletteId) -> GlassTokens {
@@ -113,46 +108,26 @@ pub fn glass_tokens(palette: PaletteId) -> GlassTokens {
             sheet_bg: Color::hex(0x161f30),
             sheet_rim: Color::hex(0xb8d4ff).alpha(0.24),
             sheet_shadow: Color::hex(0x000000).alpha(0.42),
-            pill_bg: Color::hex(0x283854),
-            pill_hover: Color::hex(0xffffff).alpha(0.09),
-            pill_rim: Color::hex(0xc4ddff).alpha(0.26),
-            pill_shadow: Color::hex(0x000000).alpha(0.30),
         },
         PaletteId::Mint => GlassTokens {
             sheet_bg: Color::hex(0xffffff),
             sheet_rim: Color::hex(0xffffff).alpha(0.95),
             sheet_shadow: Color::hex(0x0d4f46).alpha(0.10),
-            pill_bg: Color::hex(0xffffff),
-            pill_hover: Color::hex(0xffffff).alpha(0.55),
-            pill_rim: Color::hex(0xffffff).alpha(0.95),
-            pill_shadow: Color::hex(0x0d4f46).alpha(0.09),
         },
         PaletteId::Paper => GlassTokens {
             sheet_bg: Color::hex(0xfffefb),
             sheet_rim: Color::hex(0xffffff).alpha(0.95),
             sheet_shadow: Color::hex(0x3d3222).alpha(0.09),
-            pill_bg: Color::hex(0xffffff),
-            pill_hover: Color::hex(0xffffff).alpha(0.55),
-            pill_rim: Color::hex(0xffffff).alpha(0.95),
-            pill_shadow: Color::hex(0x3d3222).alpha(0.08),
         },
         PaletteId::Mist => GlassTokens {
             sheet_bg: Color::hex(0xffffff),
             sheet_rim: Color::hex(0xffffff).alpha(0.95),
             sheet_shadow: Color::hex(0x162b4d).alpha(0.10),
-            pill_bg: Color::hex(0xffffff),
-            pill_hover: Color::hex(0xffffff).alpha(0.55),
-            pill_rim: Color::hex(0xffffff).alpha(0.95),
-            pill_shadow: Color::hex(0x162b4d).alpha(0.09),
         },
         PaletteId::Sky => GlassTokens {
             sheet_bg: Color::hex(0xffffff),
             sheet_rim: Color::hex(0xffffff).alpha(0.96),
             sheet_shadow: Color::hex(0x16397a).alpha(0.10),
-            pill_bg: Color::hex(0xffffff),
-            pill_hover: Color::hex(0xffffff).alpha(0.55),
-            pill_rim: Color::hex(0xffffff).alpha(0.96),
-            pill_shadow: Color::hex(0x16397a).alpha(0.09),
         },
     }
 }

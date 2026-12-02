@@ -11,7 +11,7 @@ use tokio::task::JoinHandle;
 use crate::config::AppConfig;
 use crate::history::HistoryStore;
 use crate::macos;
-use crate::theme::{Density, GlassTokens, PaletteId, build_themes, glass_tokens, pos_badge_colors};
+use crate::theme::{Density, PaletteId, build_themes, glass_tokens, pos_badge_colors};
 use crate::translate::{
     ClauseItem, DEFAULT_API_BASE, DictCard, GlossAnalysis, GlossItem, LangCode, ModelChoice,
     TranslateRequest, detect_language, fetch_dict_card, fetch_word_gloss, is_single_word,
