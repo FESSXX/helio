@@ -642,10 +642,6 @@ pub fn speak_offline_with_rate(text: &str, rate_wpm: u32) {
     }
 }
 
-pub fn speak_offline(text: &str) {
-    speak_offline_with_rate(text, 190);
-}
-
 /// Interactive region screenshot using macOS native `screencapture -i -x`, returning PNG bytes.
 pub fn capture_region_png() -> Result<Vec<u8>, String> {
     let ts = SystemTime::now()

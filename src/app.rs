@@ -252,6 +252,7 @@ pub struct HelioApp {
 impl HelioApp {
     pub fn new(rt: Arc<Runtime>, bridge: Arc<SharedBridge>) -> Self {
         let cfg = AppConfig::load();
+        let auto_gloss = cfg.auto_gloss;
         Self {
             rt,
             bridge,
@@ -294,7 +295,7 @@ impl HelioApp {
             active_gloss_task: None,
             dict_card: None,
             dict_loading: false,
-            gloss_open: cfg.auto_gloss,
+            gloss_open: auto_gloss,
             gloss_loading: false,
             gloss_items: Vec::new(),
             gloss_clauses: Vec::new(),
