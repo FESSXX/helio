@@ -282,9 +282,7 @@ impl HelioApp {
             model: cfg.model,
             style: cfg.style,
             config: cfg,
-            source: String::from(
-                "Zero-context CPU rendering keeps idle power draw near zero, avoiding ephemeral GPU allocations.",
-            ),
+            source: String::new(),
             source_lang: LangCode::Auto,
             target_lang: LangCode::Zh,
             glossary: String::new(),
