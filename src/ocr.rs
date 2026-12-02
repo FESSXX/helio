@@ -1,5 +1,5 @@
 //! Cross-platform OS-native OCR adapter:
-//! - macOS: Apple Vision OCR (`helio-vision`) with exact bounding boxes for CoreText in-place overlay.
+//! - macOS: Apple Vision OCR (`helio-vision` on-demand daemon) for high-accuracy offline text recognition.
 //! - Windows: Built-in WinRT `Windows.Media.Ocr.OcrEngine` (Windows 10/11, zero external install).
 //! - Linux: Local `tesseract` CLI if available.
 //!
@@ -12,7 +12,7 @@ use crate::macos::OcrBlock;
 pub fn system_ocr_label() -> &'static str {
     #[cfg(target_os = "macos")]
     {
-        "Apple Vision + CoreText 原位换字（macOS 原生）"
+        "Apple Vision OCR（macOS 原生）"
     }
     #[cfg(target_os = "windows")]
     {
