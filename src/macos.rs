@@ -1488,19 +1488,61 @@ impl Drop for VisionDaemon {
     }
 }
 
-fn vision_daemon_request(req_json: &str) -> Result<String, String> {
+const VISION_DAEMON_IDLE_TTL_MS: u64 = 180_000; // 3 minutes idle auto-reap
+
+fn vision_daemon_slot() -> &'static Mutex<Option<VisionDaemon>> {
     static DAEMON: OnceLock<Mutex<Option<VisionDaemon>>> = OnceLock::new();
+    DAEMON.get_or_init(|| Mutex::new(None))
+}
+
+static VISION_DAEMON_LAST_USED_MS: AtomicU64 = AtomicU64::new(0);
+static VISION_DAEMON_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn spawn_vision_idle_reaper(expected_gen: u64) {
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_secs(15));
+        if VISION_DAEMON_GEN.load(Ordering::Relaxed) != expected_gen {
+            return;
+        }
+        let last = VISION_DAEMON_LAST_USED_MS.load(Ordering::Relaxed);
+        if now_epoch_ms().saturating_sub(last) < VISION_DAEMON_IDLE_TTL_MS {
+            continue;
+        }
+        // Only reap when idle (try_lock avoids interfering with an in-flight OCR/render call).
+        if let Ok(mut guard) = vision_daemon_slot().try_lock() {
+            let recheck_last = VISION_DAEMON_LAST_USED_MS.load(Ordering::Relaxed);
+            if VISION_DAEMON_GEN.load(Ordering::Relaxed) == expected_gen
+                && now_epoch_ms().saturating_sub(recheck_last) >= VISION_DAEMON_IDLE_TTL_MS
+            {
+                *guard = None; // Drop closes stdin & reaps helio-vision daemon cleanly
+                return;
+            }
+            if guard.is_none() {
+                return;
+            }
+        }
+    });
+}
+
+fn vision_daemon_request(req_json: &str) -> Result<String, String> {
     let helper = find_vision_helper().ok_or_else(|| "未找到 helio-vision 辅助组件".to_string())?;
-    let lock = DAEMON.get_or_init(|| Mutex::new(None));
+    let lock = vision_daemon_slot();
     let mut guard = lock.lock().map_err(|_| "守护进程锁异常".to_string())?;
+    VISION_DAEMON_LAST_USED_MS.store(now_epoch_ms(), Ordering::Relaxed);
 
     for attempt in 0..2 {
         if guard.is_none() {
             *guard = Some(VisionDaemon::spawn(&helper)?);
+            let daemon_gen = VISION_DAEMON_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+            VISION_DAEMON_LAST_USED_MS.store(now_epoch_ms(), Ordering::Relaxed);
+            spawn_vision_idle_reaper(daemon_gen);
         }
         if let Some(d) = guard.as_mut() {
             match d.request(req_json) {
-                Ok(resp) => return Ok(resp),
+                Ok(resp) => {
+                    VISION_DAEMON_LAST_USED_MS.store(now_epoch_ms(), Ordering::Relaxed);
+                    return Ok(resp);
+                }
                 Err(e) => {
                     *guard = None;
                     if attempt == 1 {
@@ -1511,19 +1553,6 @@ fn vision_daemon_request(req_json: &str) -> Result<String, String> {
         }
     }
     Err("helio-vision 守护进程请求失败".to_string())
-}
-
-/// Silently pre-warm Apple Vision's CoreML/ANE graph in the persistent background daemon at launch
-/// so every subsequent screenshot OCR completes in ~200ms instead of a 14s cold compile!
-pub fn warmup_vision_daemon_async() {
-    static WARMED: AtomicBool = AtomicBool::new(false);
-    if WARMED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    #[cfg(target_os = "macos")]
-    thread::spawn(|| {
-        let _ = vision_daemon_request(r#"{"cmd":"warmup"}"#);
-    });
 }
 
 #[derive(Deserialize)]

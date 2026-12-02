@@ -4369,7 +4369,6 @@ impl App for HelioApp {
         if self.tray.is_none() {
             self.tray = HelioTray::init(self.bridge.clone());
             selection_badge::init(self.bridge.clone(), self.config.auto_selection_icon);
-            macos::warmup_vision_daemon_async();
         }
         if !self.titlebar_applied {
             let is_compact = self.display_mode == DisplayMode::Compact;
