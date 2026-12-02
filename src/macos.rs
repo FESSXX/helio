@@ -874,6 +874,40 @@ pub fn replace_selection_with_text(text: &str) {
     }
 }
 
+/// Silently paste `text` directly into the currently focused target app (used by `⌥R` direct
+/// translate-and-replace without ever popping up Helio's window), preserving & restoring clipboard.
+pub fn paste_text_into_active_app(text: &str) {
+    let cleaned = text.trim().to_string();
+    if cleaned.is_empty() {
+        return;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let target_pid = LAST_TARGET_APP_PID.load(Ordering::Relaxed);
+        thread::spawn(move || {
+            let pb_snap = snapshot_pasteboard();
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                let _ = cb.set_text(&cleaned);
+            }
+            let count_after_write = pasteboard_change_count();
+            // Ensure focus is on the target app where ⌥R was pressed (no-op if already frontmost)
+            activate_target_app_by_pid(target_pid);
+            thread::sleep(Duration::from_millis(45));
+            post_cmd_v_cgevent();
+            thread::sleep(Duration::from_millis(260));
+            restore_pasteboard(&pb_snap, count_after_write);
+        });
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            let _ = cb.set_text(&cleaned);
+        }
+    }
+}
+
 /// Check whether any Helio window is currently visible on screen.
 /// Check whether Helio's main titled window is currently visible (ignoring NSStatusBarWindow & badge NSPanel).
 #[cfg(target_os = "macos")]

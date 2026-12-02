@@ -65,16 +65,21 @@ fn setup_global_hotkeys(bridge: Arc<SharedBridge>) -> Option<GlobalHotKeyManager
     };
 
     let hk_translate = HotKey::new(Some(Modifiers::ALT), Code::KeyD);
+    let hk_replace = HotKey::new(Some(Modifiers::ALT), Code::KeyR);
     let hk_screenshot = HotKey::new(Some(Modifiers::ALT), Code::KeyS);
 
     if let Err(e) = manager.register(hk_translate) {
         eprintln!("[Helio] 注册 ⌥D 快捷键失败: {e}");
+    }
+    if let Err(e) = manager.register(hk_replace) {
+        eprintln!("[Helio] 注册 ⌥R 快捷键失败: {e}");
     }
     if let Err(e) = manager.register(hk_screenshot) {
         eprintln!("[Helio] 注册 ⌥S 快捷键失败: {e}");
     }
 
     let id_translate = hk_translate.id();
+    let id_replace = hk_replace.id();
     let id_screenshot = hk_screenshot.id();
 
     thread::spawn(move || {
@@ -104,6 +109,17 @@ fn setup_global_hotkeys(bridge: Arc<SharedBridge>) -> Option<GlobalHotKeyManager
                     bridge.push(AsyncEvent::ToastMessage(String::from(
                         "未检测到选中文字（如需翻译剪贴板内容，请点击「剪贴板」按钮）",
                     )));
+                }
+            } else if event.id == id_replace {
+                // Silent direct translate & replace (⌥R): NEVER pops up Helio or steals focus!
+                let cfg = AppConfig::load();
+                if let Some(app_name) = macos::frontmost_app_name() {
+                    if cfg.is_blacklisted(&app_name) {
+                        continue;
+                    }
+                }
+                if let Some(text) = macos::grab_selected_text() {
+                    bridge.push(AsyncEvent::HotkeyDirectReplace(text));
                 }
             } else if event.id == id_screenshot {
                 // Capture screenshot directly from background thread even if main window is hidden!

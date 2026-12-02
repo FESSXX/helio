@@ -84,6 +84,12 @@ impl TranslateStyle {
 /// can NEVER overwrite each other's results, status, errors, or saved history.
 pub enum AsyncEvent {
     HotkeyGrabbedText(String),
+    HotkeyDirectReplace(String),
+    DirectReplaceFinished {
+        source: String,
+        target_label: String,
+        translated: String,
+    },
     TrayShowEditorial,
     TrayShowCompact,
     TrayOpenHistory,
@@ -348,6 +354,7 @@ pub struct HelioApp {
     req_id: u64,
     active_task: Option<JoinHandle<()>>,
     active_gloss_task: Option<JoinHandle<()>>,
+    direct_replace_task: Option<JoinHandle<()>>,
 
     // Word Dictionary Card
     dict_card: Option<DictCard>,
@@ -437,6 +444,7 @@ impl HelioApp {
             gloss_open_idx: None,
             source_editing: false,
             shot: ScreenshotSession::new(),
+            direct_replace_task: None,
             history: HistoryStore::load(),
             history_query: String::new(),
             vocab: VocabStore::load(),
@@ -1001,6 +1009,52 @@ impl HelioApp {
         }));
     }
 
+    fn start_direct_replace(&mut self, text: String) {
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(handle) = self.direct_replace_task.take() {
+            handle.abort();
+        }
+        let target_lang = smart_target_for(&trimmed, self.target_lang, self.source_lang);
+        let target_label = target_lang.short_label().to_string();
+        let (api_base, api_key, model_override, _) = self.active_engine();
+        let instruction = self.effective_instruction();
+        let glossary = self.config.merged_glossary(&self.glossary);
+        let model = self.model;
+        let source_lang = self.source_lang;
+        let bridge = self.bridge.clone();
+
+        self.direct_replace_task = Some(self.rt.spawn(async move {
+            let req = TranslateRequest {
+                api_base,
+                api_key,
+                model_override,
+                text: trimmed.clone(),
+                source_lang,
+                target_lang,
+                model,
+                glossary,
+                instruction,
+            };
+            match stream_translate(req, |_| {}).await {
+                Ok(final_text) if !final_text.trim().is_empty() => {
+                    macos::paste_text_into_active_app(&final_text);
+                    bridge.push(AsyncEvent::DirectReplaceFinished {
+                        source: trimmed,
+                        target_label,
+                        translated: final_text,
+                    });
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    bridge.push(AsyncEvent::ToastMessage(format!("直接翻译替换失败：{err}")));
+                }
+            }
+        }));
+    }
+
     fn drain_events(&mut self) {
         for ev in self.bridge.drain() {
             match ev {
@@ -1016,6 +1070,16 @@ impl HelioApp {
                         self.enter_editorial();
                     }
                     self.start_translation();
+                }
+                AsyncEvent::HotkeyDirectReplace(text) => {
+                    self.start_direct_replace(text);
+                }
+                AsyncEvent::DirectReplaceFinished {
+                    source,
+                    target_label,
+                    translated,
+                } => {
+                    self.history.record(&source, &translated, &target_label);
                 }
                 AsyncEvent::TrayShowEditorial => {
                     self.enter_editorial();
@@ -3507,6 +3571,7 @@ impl HelioApp {
                             ui.grid_cols(2).w_fill().gap(8).children(|ui| {
                                 for (key, desc) in [
                                     ("⌥D", "跨应用抓取选中文本翻译"),
+                                    ("⌥R", "直接翻译选中文本并原位替换（不弹窗）"),
                                     ("⌥S", "区域框选截图文字识别与翻译"),
                                     ("⌘↩", "立即触发翻译"),
                                     ("⌘⇧C", "一键复制当前译文"),
