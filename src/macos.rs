@@ -1205,17 +1205,20 @@ pub fn speak_offline_with_rate(text: &str, rate_wpm: u32) {
 
 #[derive(Debug)]
 pub enum CaptureOutcome {
-    Captured(Vec<u8>),
+    Captured {
+        png_bytes: Vec<u8>,
+        fallback_notice: Option<String>,
+    },
     CopiedOnly,
 }
 
 /// Interactive region screenshot: auto-hides Helio's own window, launches our Bob/Snipaste-style
-/// native fullscreen overlay (`helio-vision capture`) with dimmed scrim, bright spotlight cutout,
-/// 4x Retina magnifier loupe, live pixel dimensions, 8-handle adjustment, and floating action bar.
-/// Falls back cleanly to macOS `screencapture -i -x` if the overlay helper is unavailable.
+/// native fullscreen overlay (`helio-vision capture`) when Screen Recording TCC is granted;
+/// if Screen Recording isn't granted yet (e.g. right after an ad-hoc rebuild), immediately uses
+/// Apple's privileged `screencapture -i -x` so real app windows & in-place OCR ALWAYS work!
 pub fn capture_region_png() -> Result<CaptureOutcome, String> {
     hide_windows_for_capture_async();
-    // Wait briefly so macOS WindowServer removes Helio's own window before freezing the screen.
+    // Wait briefly so macOS WindowServer removes Helio's own window before capture.
     thread::sleep(Duration::from_millis(140));
 
     let ts = SystemTime::now()
@@ -1224,32 +1227,40 @@ pub fn capture_region_png() -> Result<CaptureOutcome, String> {
         .unwrap_or(0);
     let path = std::env::temp_dir().join(format!("helio_shot_{ts}.png"));
 
-    if let Some(helper) = find_vision_helper() {
-        if let Ok(status) = Command::new(&helper).arg("capture").arg(&path).status() {
-            match status.code() {
-                Some(0) if path.exists() => {
-                    let bytes = std::fs::read(&path).map_err(|e| format!("读取截图失败: {e}"))?;
-                    let _ = std::fs::remove_file(&path);
-                    if bytes.is_empty() {
-                        restore_windows_after_capture_cancel_async();
-                        return Err("未捕获到截图内容".to_string());
+    let has_screen_perm = is_screen_recording_granted();
+    if has_screen_perm {
+        if let Some(helper) = find_vision_helper() {
+            if let Ok(status) = Command::new(&helper).arg("capture").arg(&path).status() {
+                match status.code() {
+                    Some(0) if path.exists() => {
+                        let bytes =
+                            std::fs::read(&path).map_err(|e| format!("读取截图失败: {e}"))?;
+                        let _ = std::fs::remove_file(&path);
+                        if bytes.is_empty() {
+                            restore_windows_after_capture_cancel_async();
+                            return Err("未捕获到截图内容".to_string());
+                        }
+                        CAPTURE_HIDDEN_WAS_VISIBLE
+                            .store(false, std::sync::atomic::Ordering::SeqCst);
+                        return Ok(CaptureOutcome::Captured {
+                            png_bytes: bytes,
+                            fallback_notice: None,
+                        });
                     }
-                    CAPTURE_HIDDEN_WAS_VISIBLE.store(false, std::sync::atomic::Ordering::SeqCst);
-                    return Ok(CaptureOutcome::Captured(bytes));
-                }
-                Some(2) => {
-                    let _ = std::fs::remove_file(&path);
-                    restore_windows_after_capture_cancel_async();
-                    return Ok(CaptureOutcome::CopiedOnly);
-                }
-                Some(1) => {
-                    let _ = std::fs::remove_file(&path);
-                    restore_windows_after_capture_cancel_async();
-                    return Err("已取消截图".to_string());
-                }
-                _ => {
-                    // Code 3 or unexpected failure -> fall back seamlessly to macOS screencapture -i
-                    let _ = std::fs::remove_file(&path);
+                    Some(2) => {
+                        let _ = std::fs::remove_file(&path);
+                        restore_windows_after_capture_cancel_async();
+                        return Ok(CaptureOutcome::CopiedOnly);
+                    }
+                    Some(1) => {
+                        let _ = std::fs::remove_file(&path);
+                        restore_windows_after_capture_cancel_async();
+                        return Err("已取消截图".to_string());
+                    }
+                    _ => {
+                        // Code 3 or unexpected failure -> fall back seamlessly to macOS screencapture -i
+                        let _ = std::fs::remove_file(&path);
+                    }
                 }
             }
         }
@@ -1279,7 +1290,17 @@ pub fn capture_region_png() -> Result<CaptureOutcome, String> {
         return Err("未捕获到截图内容".to_string());
     }
     CAPTURE_HIDDEN_WAS_VISIBLE.store(false, std::sync::atomic::Ordering::SeqCst);
-    Ok(CaptureOutcome::Captured(bytes))
+    let fallback_notice = if !has_screen_perm {
+        Some(String::from(
+            "已用系统原生框选保证完整抓图（到「设置 → 快捷键与权限」勾选屏幕录制并重启即可开启 4× 放大镜遮罩）",
+        ))
+    } else {
+        None
+    };
+    Ok(CaptureOutcome::Captured {
+        png_bytes: bytes,
+        fallback_notice,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

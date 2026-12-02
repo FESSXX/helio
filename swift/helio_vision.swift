@@ -1085,6 +1085,13 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
 }
 
 func runInteractiveCapture(outPath: String) {
+    // Non-interactive `screencapture -x -R` silently strips app windows to desktop wallpaper
+    // when Screen Recording TCC is not granted for the current app bundle signature.
+    // Exit 3 immediately so Helio seamlessly falls back to Apple's privileged `screencapture -i -x`
+    // (which always captures full app windows and preserves in-place OCR translation!).
+    guard CGPreflightScreenCaptureAccess() else {
+        exit(3)
+    }
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     let delegate = CaptureAppDelegate(outPath: outPath)

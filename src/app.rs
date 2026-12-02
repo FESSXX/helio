@@ -872,8 +872,14 @@ impl HelioApp {
         self.shot.error_msg = None;
         let bridge = self.bridge.clone();
         std::thread::spawn(move || match macos::capture_region_png() {
-            Ok(macos::CaptureOutcome::Captured(png_bytes)) => {
+            Ok(macos::CaptureOutcome::Captured {
+                png_bytes,
+                fallback_notice,
+            }) => {
                 macos::show_and_activate_window_async();
+                if let Some(msg) = fallback_notice {
+                    bridge.push(AsyncEvent::ToastMessage(msg));
+                }
                 bridge.push(AsyncEvent::ScreenshotCaptured {
                     capture_gen,
                     png_bytes,
