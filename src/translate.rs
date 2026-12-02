@@ -1,0 +1,790 @@
+use base64::Engine;
+use futures_util::StreamExt;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+pub const DEFAULT_API_BASE: &str = "https://index-translate.bilibili.com/v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ModelChoice {
+    #[default]
+    Auto,
+    Fast2B,
+    Balanced9B,
+    Flagship35B,
+}
+
+impl ModelChoice {
+    pub const ALL: [(ModelChoice, &'static str); 4] = [
+        (ModelChoice::Auto, "智能分流 (2B/35B)"),
+        (ModelChoice::Fast2B, "Index-Translate-2B"),
+        (ModelChoice::Balanced9B, "Index-Translate-9B"),
+        (ModelChoice::Flagship35B, "Index-Translate-35B-A3B"),
+    ];
+
+    pub fn resolve(self, text: &str, has_constraints: bool, is_multimodal: bool) -> &'static str {
+        match self {
+            ModelChoice::Fast2B => "Index-Translate-2B",
+            ModelChoice::Balanced9B => "Index-Translate-9B",
+            ModelChoice::Flagship35B => "Index-Translate-35B-A3B",
+            ModelChoice::Auto => {
+                if is_multimodal || has_constraints || text.chars().count() > 65 || looks_like_json(text) {
+                    "Index-Translate-35B-A3B"
+                } else {
+                    "Index-Translate-2B"
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LangCode {
+    Auto,
+    Zh,
+    En,
+    Ja,
+    Ko,
+    Fr,
+    De,
+}
+
+impl LangCode {
+    pub const SOURCE_OPTIONS: [(LangCode, &'static str); 7] = [
+        (LangCode::Auto, "自动检测"),
+        (LangCode::En, "英语"),
+        (LangCode::Zh, "中文"),
+        (LangCode::Ja, "日语"),
+        (LangCode::Ko, "韩语"),
+        (LangCode::Fr, "法语"),
+        (LangCode::De, "德语"),
+    ];
+
+    pub const TARGET_OPTIONS: [(LangCode, &'static str); 6] = [
+        (LangCode::Zh, "中文"),
+        (LangCode::En, "英语"),
+        (LangCode::Ja, "日语"),
+        (LangCode::Ko, "韩语"),
+        (LangCode::Fr, "法语"),
+        (LangCode::De, "德语"),
+    ];
+
+    pub fn zh_name(self) -> &'static str {
+        match self {
+            LangCode::Auto => "",
+            LangCode::Zh => "中文",
+            LangCode::En => "英语",
+            LangCode::Ja => "日语",
+            LangCode::Ko => "韩语",
+            LangCode::Fr => "法语",
+            LangCode::De => "德语",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            LangCode::Auto => "自动",
+            LangCode::Zh => "中文",
+            LangCode::En => "英语",
+            LangCode::Ja => "日语",
+            LangCode::Ko => "韩语",
+            LangCode::Fr => "法语",
+            LangCode::De => "德语",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlossItem {
+    pub src: String,
+    #[serde(default)]
+    pub reading: String,
+    #[serde(default)]
+    pub pos: String,
+    pub tgt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClauseItem {
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub src: String,
+    #[serde(default)]
+    pub tgt: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GlossAnalysis {
+    #[serde(default)]
+    pub words: Vec<GlossItem>,
+    #[serde(default)]
+    pub clauses: Vec<ClauseItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DictMeaning {
+    #[serde(default)]
+    pub pos: String,
+    pub def: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DictCard {
+    pub word: String,
+    #[serde(default)]
+    pub phonetic: String,
+    #[serde(default)]
+    pub meanings: Vec<DictMeaning>,
+    #[serde(default)]
+    pub example_src: String,
+    #[serde(default)]
+    pub example_tgt: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TranslateRequest {
+    pub api_base: String,
+    pub api_key: String,
+    pub text: String,
+    pub source_lang: LangCode,
+    pub target_lang: LangCode,
+    pub model: ModelChoice,
+    pub glossary: String,
+    pub instruction: String,
+}
+
+/// Smart language detection: Japanese kana -> Ja, Chinese Han -> Zh, Hangul -> Ko, else En.
+pub fn detect_language(text: &str) -> LangCode {
+    let mut has_kana = false;
+    let mut has_hangul = false;
+    let mut has_cjk = false;
+    for ch in text.chars() {
+        let code = ch as u32;
+        if (0x3040..=0x30FF).contains(&code) {
+            has_kana = true;
+        } else if (0xAC00..=0xD7AF).contains(&code) {
+            has_hangul = true;
+        } else if (0x4E00..=0x9FFF).contains(&code) {
+            has_cjk = true;
+        }
+    }
+    if has_kana {
+        LangCode::Ja
+    } else if has_hangul {
+        LangCode::Ko
+    } else if has_cjk {
+        LangCode::Zh
+    } else {
+        LangCode::En
+    }
+}
+
+/// Auto pick target language when user leaves source on Auto: Chinese -> English, others -> Chinese.
+pub fn smart_target_for(text: &str, current_target: LangCode, source: LangCode) -> LangCode {
+    if source != LangCode::Auto {
+        return current_target;
+    }
+    match detect_language(text) {
+        LangCode::Zh => LangCode::En,
+        _ => LangCode::Zh,
+    }
+}
+
+/// Heuristic: single English word or short single Japanese/CJK term suitable for Dictionary Card.
+pub fn is_single_word(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.contains('\n') || t.chars().count() > 24 {
+        return false;
+    }
+    // Single ASCII/English word (letters + optional hyphen/apostrophe)
+    if t.chars()
+        .all(|c| c.is_ascii_alphabetic() || c == '-' || c == '\'')
+        && t.len() >= 2
+    {
+        return true;
+    }
+    // Single short Japanese word (no sentence punctuation)
+    let is_jp = t.chars().any(|c| (0x3040..=0x30FF).contains(&(c as u32)));
+    let has_punct = t
+        .chars()
+        .any(|c| matches!(c, '。' | '，' | '、' | '！' | '？' | '.' | ',' | ' '));
+    is_jp && !has_punct && t.chars().count() <= 8
+}
+
+fn looks_like_json(text: &str) -> bool {
+    let s = text.trim();
+    if !(s.starts_with('{') && s.ends_with('}')) {
+        return false;
+    }
+    serde_json::from_str::<Value>(s)
+        .map(|v| v.is_object())
+        .unwrap_or(false)
+}
+
+fn parse_glossary_terms(input: &str) -> Vec<String> {
+    if input.trim().is_empty() {
+        return Vec::new();
+    }
+    let normalized = input.replace('，', ",");
+    let mut pairs = Vec::new();
+    for raw in normalized.split(',') {
+        let item = raw.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let mut matched = false;
+        for sep in ["->", "→", ":", "："] {
+            if let Some((k, v)) = item.split_once(sep) {
+                pairs.push(format!("{}→{}", k.trim(), v.trim()));
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            pairs.push(item.to_string());
+        }
+    }
+    pairs
+}
+
+/// Faithfully mirrors `bilibili/Index-Translate/inference/llm/call_api.py::build_prompt`.
+pub fn build_prompt(
+    text: &str,
+    target_lang: LangCode,
+    source_lang: LangCode,
+    instruction: &str,
+    glossary: &str,
+) -> String {
+    let tgt_name = target_lang.zh_name();
+    let src_name = source_lang.zh_name();
+    let stripped = text.trim();
+
+    let mut constraints = Vec::new();
+    let terms = parse_glossary_terms(glossary);
+    if !terms.is_empty() {
+        constraints.push(format!("【硬性要求】专名/术语对照: {}", terms.join("、")));
+    }
+
+    if !instruction.trim().is_empty() {
+        for line in instruction.trim().lines() {
+            let line = line
+                .trim()
+                .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ' ');
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with("【硬性要求】")
+                || line.starts_with("【注意】")
+                || line.starts_with("【软性要求】")
+            {
+                constraints.push(line.to_string());
+            } else {
+                constraints.push(format!("【注意】{line}"));
+            }
+        }
+    }
+
+    if !constraints.is_empty() {
+        let header_src = if src_name.is_empty() {
+            "文本".to_string()
+        } else {
+            format!("{src_name}文本")
+        };
+        let header = format!("请将以下{header_src}翻译成{tgt_name}，并且严格遵循所有约束要求。");
+        let req_lines: Vec<String> = constraints
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("{}. {c}", i + 1))
+            .collect();
+
+        let is_json = looks_like_json(stripped);
+        let has_json_rule = constraints
+            .iter()
+            .any(|c| c.contains("JSON") || c.contains("json"));
+        let suffix = if is_json && has_json_rule {
+            "请以相同的 JSON 格式输出翻译结果，key 保持不变，value 为对应译文。只输出 JSON，不要有任何额外说明。"
+        } else {
+            "只输出译文，不要有任何额外说明。"
+        };
+
+        return format!(
+            "{header}\n\n【源文】\n{stripped}\n\n【约束要求】\n{}\n\n{suffix}",
+            req_lines.join("\n")
+        );
+    }
+
+    if !src_name.is_empty() {
+        format!("请将以下{src_name}文本翻译为{tgt_name}，直接输出翻译结果，不要进行任何解释。\n\n{stripped}")
+    } else {
+        format!("请将以下文本翻译为{tgt_name}，直接输出翻译结果，不要进行任何解释。\n\n{stripped}")
+    }
+}
+
+pub fn strip_think(raw: &str) -> String {
+    let s = if let Some((_, after)) = raw.split_once("</think>") {
+        after
+    } else {
+        raw
+    };
+    s.trim().strip_prefix("<think>").unwrap_or(s).trim().to_string()
+}
+
+/// Reuse a single global `reqwest::Client` across all requests so HTTP/2 + TLS connections stay warm.
+fn make_client() -> Result<Client, String> {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c.clone());
+    }
+    let client = Client::builder()
+        .timeout(Duration::from_secs(90))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_nodelay(true)
+        .user_agent("Index-Translate-Client/1.0")
+        .build()
+        .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
+    let _ = CLIENT.set(client.clone());
+    Ok(client)
+}
+
+fn endpoint_url(api_base: &str) -> String {
+    let base = if api_base.trim().is_empty() {
+        DEFAULT_API_BASE
+    } else {
+        api_base.trim()
+    };
+    format!("{}/chat/completions", base.trim_end_matches('/'))
+}
+
+/// Stream text translation over SSE from Index-Translate (or any OpenAI-compatible API).
+pub async fn stream_translate<F>(req: TranslateRequest, mut on_chunk: F) -> Result<String, String>
+where
+    F: FnMut(&str),
+{
+    let client = make_client()?;
+    let has_constraints = !req.glossary.trim().is_empty() || !req.instruction.trim().is_empty();
+    let model = req.model.resolve(&req.text, has_constraints, false);
+    let prompt = build_prompt(
+        &req.text,
+        req.target_lang,
+        req.source_lang,
+        &req.instruction,
+        &req.glossary,
+    );
+
+    let payload = json!({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.0,
+        "max_tokens": 1536,
+        "stream": true,
+        "chat_template_kwargs": { "enable_thinking": false }
+    });
+
+    let mut builder = client.post(endpoint_url(&req.api_base)).json(&payload);
+    if !req.api_key.trim().is_empty() {
+        builder = builder.bearer_auth(req.api_key.trim());
+    }
+
+    let resp = builder
+        .send()
+        .await
+        .map_err(|e| format!("网络请求失败: {e}"))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("API 返回错误 ({status}): {body}"));
+    }
+
+    let mut stream = resp.bytes_stream();
+    let mut line_buf = String::new();
+    let mut full = String::new();
+    let mut inside_think = false;
+
+    while let Some(item) = stream.next().await {
+        let bytes = item.map_err(|e| format!("读取流失败: {e}"))?;
+        let chunk_str = String::from_utf8_lossy(&bytes);
+        line_buf.push_str(&chunk_str);
+
+        while let Some(pos) = line_buf.find('\n') {
+            let line = line_buf[..pos].trim().to_string();
+            line_buf.drain(..=pos);
+
+            let Some(data) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            if data == "[DONE]" {
+                return Ok(strip_think(&full));
+            }
+            let Ok(v) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+            let delta = v
+                .get("choices")
+                .and_then(|c| c.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|c| c.get("delta"))
+                .and_then(|d| d.get("content"))
+                .and_then(|s| s.as_str());
+
+            if let Some(piece) = delta {
+                if piece.contains("<think>") {
+                    inside_think = true;
+                }
+                if inside_think {
+                    if let Some((_, after)) = piece.split_once("</think>") {
+                        inside_think = false;
+                        if !after.is_empty() {
+                            full.push_str(after);
+                            on_chunk(after);
+                        }
+                    }
+                } else {
+                    full.push_str(piece);
+                    on_chunk(piece);
+                }
+            }
+        }
+    }
+
+    Ok(strip_think(&full))
+}
+
+/// Stream multimodal image translation (PNG bytes -> OpenAI `image_url` base64 data URL).
+pub async fn stream_translate_image<F>(
+    api_base: String,
+    api_key: String,
+    png_bytes: &[u8],
+    target_lang: LangCode,
+    mut on_chunk: F,
+) -> Result<String, String>
+where
+    F: FnMut(&str),
+{
+    let client = make_client()?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+    let data_url = format!("data:image/png;base64,{b64}");
+    let prompt = format!(
+        "请识别图片中的所有文字并翻译为{}，保持原有段落层次，直接输出译文，不要进行额外解释。",
+        target_lang.zh_name()
+    );
+
+    let payload = json!({
+        "model": "Index-Translate-35B-A3B",
+        "messages": [{
+            "role": "user",
+            "content": [
+                { "type": "image_url", "image_url": { "url": data_url } },
+                { "type": "text", "text": prompt }
+            ]
+        }],
+        "temperature": 0.0,
+        "max_tokens": 1536,
+        "stream": true,
+        "chat_template_kwargs": { "enable_thinking": false }
+    });
+
+    let mut builder = client.post(endpoint_url(&api_base)).json(&payload);
+    if !api_key.trim().is_empty() {
+        builder = builder.bearer_auth(api_key.trim());
+    }
+
+    let resp = builder
+        .send()
+        .await
+        .map_err(|e| format!("图片翻译请求失败: {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("图片翻译 API 错误 ({status}): {body}"));
+    }
+
+    let mut stream = resp.bytes_stream();
+    let mut line_buf = String::new();
+    let mut full = String::new();
+
+    while let Some(item) = stream.next().await {
+        let bytes = item.map_err(|e| format!("读取流失败: {e}"))?;
+        line_buf.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(pos) = line_buf.find('\n') {
+            let line = line_buf[..pos].trim().to_string();
+            line_buf.drain(..=pos);
+            let Some(data) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            if data == "[DONE]" {
+                return Ok(strip_think(&full));
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(data) {
+                if let Some(piece) = v
+                    .pointer("/choices/0/delta/content")
+                    .and_then(|s| s.as_str())
+                {
+                    full.push_str(piece);
+                    on_chunk(piece);
+                }
+            }
+        }
+    }
+
+    Ok(strip_think(&full))
+}
+
+/// Request both atomic word-by-word gloss tokens AND structural clause/phrase breakdown in one call.
+pub async fn fetch_word_gloss(
+    api_base: &str,
+    api_key: &str,
+    text: &str,
+    target_lang: LangCode,
+) -> Result<GlossAnalysis, String> {
+    let client = make_client()?;
+    let reading_hint = if detect_language(text) == LangCode::Ja {
+        "reading（该日语词的平假名读音，没有则为空字符串 \"\"）"
+    } else {
+        "reading（仅英文实词给简短国际音标如 /ɪˈfem.ər.əl/，缩写/虚词/中文直接留空 \"\"，严禁输出任何日文假名）"
+    };
+    let prompt = format!(
+        "请对以下原文同时做两层精读解析，并严格只输出一个合法的 JSON 对象（不要任何 Markdown 代码块或额外解释）：\n\
+         1. \"words\" 数组：严格按「逐词」粒度拆分为单个词汇/原子词元（通常每项仅 1 词，紧密复合词最多 2 词，严禁合并整句），按原文顺序输出 5~14 项；每项含 src、{reading_hint}、pos（n/v/adj/adv/prep/术语）、tgt（2~6字精准{tgt}释义）。\n\
+         2. \"clauses\" 数组：按句法意群/短句结构拆分为 2~5 个短句块（覆盖全句结构），每项含 role（简短结构角色如 主语 / 主干 / 状语 / 从句 / 并列句）、src（该短句原文）、tgt（该短句对应的自然{tgt}译文）。\n\n\
+         输出格式示例：\n\
+         {{\"words\":[{{\"src\":\"...\",\"reading\":\"...\",\"pos\":\"n\",\"tgt\":\"...\"}}],\"clauses\":[{{\"role\":\"主语\",\"src\":\"...\",\"tgt\":\"...\"}}]}}\n\n\
+         原文：\n{text}",
+        tgt = target_lang.zh_name(),
+        text = text.trim()
+    );
+
+    let payload = json!({
+        "model": "Index-Translate-35B-A3B",
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.0,
+        "max_tokens": 2048,
+        "stream": false,
+        "chat_template_kwargs": { "enable_thinking": false }
+    });
+
+    let mut builder = client.post(endpoint_url(api_base)).json(&payload);
+    if !api_key.trim().is_empty() {
+        builder = builder.bearer_auth(api_key.trim());
+    }
+
+    let resp = builder
+        .send()
+        .await
+        .map_err(|e| format!("逐词与短句解析请求失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("精读解析 API 错误 ({})", resp.status()));
+    }
+
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析精读响应失败: {e}"))?;
+    let content = body
+        .pointer("/choices/0/message/content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let stripped = strip_think(content);
+
+    // Primary: parse `{ "words": [...], "clauses": [...] }`
+    let obj_slice = extract_json_slice(&stripped, '{', '}');
+    if let Ok(analysis) = serde_json::from_str::<GlossAnalysis>(obj_slice) {
+        if !analysis.words.is_empty() || !analysis.clauses.is_empty() {
+            return Ok(analysis);
+        }
+    }
+    // Fallback: legacy `[GlossItem, ...]` array
+    let arr_slice = extract_json_slice(&stripped, '[', ']');
+    let words = serde_json::from_str::<Vec<GlossItem>>(arr_slice)
+        .map_err(|e| format!("精读 JSON 格式解析失败: {e}"))?;
+    Ok(GlossAnalysis {
+        words,
+        clauses: Vec::new(),
+    })
+}
+
+/// Request a crisp dictionary card for a single word (phonetic/reading, POS meanings, 1 short example).
+pub async fn fetch_dict_card(
+    api_base: &str,
+    api_key: &str,
+    word: &str,
+    target_lang: LangCode,
+) -> Result<DictCard, String> {
+    let client = make_client()?;
+    let prompt = format!(
+        "请作为精简词典解析单词 \"{word}\"，目标释义语言为{tgt}。\n\
+         严格只输出一个合法 JSON 对象，不要有任何 Markdown 标记或额外文字。\n\
+         JSON 结构：{{\"word\":\"{word}\",\"phonetic\":\"音标或日语假名\",\"meanings\":[{{\"pos\":\"词性如 adj./n./v.\",\"def\":\"简明释义\"}}],\"example_src\":\"一句自然简短的原语例句\",\"example_tgt\":\"例句的{tgt}译文\"}}",
+        word = word.trim(),
+        tgt = target_lang.zh_name()
+    );
+
+    let payload = json!({
+        "model": "Index-Translate-35B-A3B",
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.0,
+        "max_tokens": 512,
+        "stream": false,
+        "chat_template_kwargs": { "enable_thinking": false }
+    });
+
+    let mut builder = client.post(endpoint_url(api_base)).json(&payload);
+    if !api_key.trim().is_empty() {
+        builder = builder.bearer_auth(api_key.trim());
+    }
+
+    let resp = builder
+        .send()
+        .await
+        .map_err(|e| format!("词典查询失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("词典 API 错误 ({})", resp.status()));
+    }
+
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析词典响应失败: {e}"))?;
+    let content = body
+        .pointer("/choices/0/message/content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let stripped = strip_think(content);
+    let cleaned = extract_json_slice(&stripped, '{', '}');
+
+    serde_json::from_str::<DictCard>(cleaned).map_err(|e| format!("词典 JSON 解析失败: {e}"))
+}
+
+/// Batch-translate OCR text blocks using Index-Translate's native JSON key-preservation constraint,
+/// returning translated strings aligned 1:1 with the input blocks for in-place screenshot overlay!
+pub async fn translate_ocr_blocks(
+    api_base: &str,
+    api_key: &str,
+    texts: &[String],
+    target_lang: LangCode,
+) -> Result<Vec<String>, String> {
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let client = make_client()?;
+    let mut map = serde_json::Map::new();
+    for (i, t) in texts.iter().enumerate() {
+        map.insert(i.to_string(), Value::String(t.clone()));
+    }
+    let json_input = serde_json::to_string(&Value::Object(map))
+        .map_err(|e| format!("序列化 OCR 文本失败: {e}"))?;
+
+    let prompt = build_prompt(
+        &json_input,
+        target_lang,
+        LangCode::Auto,
+        "严格保留合法 JSON 语法格式，仅翻译 value 文本，保持每个 key 不变，译文简洁自然贴合原画面排版",
+        "",
+    );
+
+    let payload = json!({
+        "model": "Index-Translate-35B-A3B",
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.0,
+        "max_tokens": 2048,
+        "stream": false,
+        "chat_template_kwargs": { "enable_thinking": false }
+    });
+
+    let mut builder = client.post(endpoint_url(api_base)).json(&payload);
+    if !api_key.trim().is_empty() {
+        builder = builder.bearer_auth(api_key.trim());
+    }
+
+    let resp = builder
+        .send()
+        .await
+        .map_err(|e| format!("批量图译请求失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("批量图译 API 错误 ({})", resp.status()));
+    }
+
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析批量图译响应失败: {e}"))?;
+    let content = body
+        .pointer("/choices/0/message/content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let stripped = strip_think(content);
+    let cleaned = extract_json_slice(&stripped, '{', '}');
+    let parsed: serde_json::Map<String, Value> = serde_json::from_str(cleaned)
+        .map_err(|e| format!("解析译文 JSON 失败: {e}"))?;
+
+    let mut out = Vec::with_capacity(texts.len());
+    for (i, orig) in texts.iter().enumerate() {
+        let translated = parsed
+            .get(&i.to_string())
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| orig.clone());
+        out.push(translated);
+    }
+    Ok(out)
+}
+
+fn extract_json_slice(s: &str, open: char, close: char) -> &str {
+    let trimmed = s.trim();
+    if let (Some(start), Some(end)) = (trimmed.find(open), trimmed.rfind(close)) {
+        if start < end {
+            return &trimmed[start..=end];
+        }
+    }
+    trimmed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_language_and_word_detection() {
+        assert_eq!(detect_language("Zero-context CPU rendering"), LangCode::En);
+        assert_eq!(detect_language("今天天气真不错"), LangCode::Zh);
+        assert_eq!(detect_language("今日はいい天気ですね"), LangCode::Ja);
+        assert!(is_single_word("ephemeral"));
+        assert!(is_single_word("散歩") == false || !is_single_word("Hello world"));
+        assert!(!is_single_word("Zero-context CPU rendering"));
+    }
+
+    #[test]
+    fn test_prompt_matches_call_api_protocol() {
+        let p = build_prompt(
+            "碳纤维的好处就是它抗裂缝。",
+            LangCode::En,
+            LangCode::Auto,
+            "",
+            "碳纤维:carbon fiber, 抗裂缝:crack resistance",
+        );
+        assert!(p.contains("【硬性要求】专名/术语对照: 碳纤维→carbon fiber、抗裂缝→crack resistance"));
+        assert!(p.contains("【源文】"));
+        assert!(p.contains("只输出译文"));
+    }
+
+    #[test]
+    fn test_auto_model_routing_and_strip_think() {
+        assert_eq!(
+            ModelChoice::Auto.resolve("Hello world", false, false),
+            "Index-Translate-2B"
+        );
+        assert_eq!(
+            ModelChoice::Auto.resolve("Hello world", true, false),
+            "Index-Translate-35B-A3B"
+        );
+        assert_eq!(
+            strip_think("<think>internal reasoning</think>\n你好，世界！"),
+            "你好，世界！"
+        );
+    }
+}

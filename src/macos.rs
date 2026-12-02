@@ -1,0 +1,828 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::process::{Child, Command};
+use std::sync::{Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Turn every Helio NSWindow into a seamless macOS Unified Toolbar + Full-Size Content View window
+/// (transparent titlebar, hidden system title, traffic lights vertically centered in a 52px header).
+#[cfg(target_os = "macos")]
+pub fn apply_unified_titlebar() {
+    use objc2::{MainThreadMarker, MainThreadOnly};
+    use objc2_app_kit::{
+        NSApplication, NSToolbar, NSWindowStyleMask, NSWindowTitleVisibility,
+        NSWindowToolbarStyle,
+    };
+    use objc2_foundation::NSString;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    for win in app.windows().iter() {
+        let mask = win.styleMask();
+        if !mask.contains(NSWindowStyleMask::FullSizeContentView) {
+            win.setStyleMask(mask | NSWindowStyleMask::FullSizeContentView);
+            win.setTitlebarAppearsTransparent(true);
+            win.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+            let id = NSString::from_str("io.sunflower.helio.unified-toolbar");
+            let toolbar = NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), &id);
+            win.setToolbar(Some(&toolbar));
+            win.setToolbarStyle(NSWindowToolbarStyle::UnifiedCompact);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn apply_unified_titlebar() {}
+
+/// Apply REAL hardware-accelerated macOS behind-window frosted blur (`NSVisualEffectView`)
+/// underneath CPUI's `CALayer` so the desktop & background windows blur smoothly through Helio in real time!
+#[cfg(target_os = "macos")]
+pub fn apply_native_liquid_glass(enabled: bool, dark: bool) {
+    use objc2::{MainThreadMarker, MainThreadOnly};
+    use objc2_app_kit::{
+        NSAppearance, NSAppearanceCustomization, NSAppearanceNameVibrantDark,
+        NSAppearanceNameVibrantLight, NSApplication, NSAutoresizingMaskOptions, NSColor,
+        NSUserInterfaceItemIdentification, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+        NSVisualEffectState, NSVisualEffectView, NSWindowOrderingMode,
+    };
+    use objc2_foundation::NSString;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let glass_id = NSString::from_str("helio.liquid-glass");
+
+    for win in app.windows().iter() {
+        let Some(content_view) = win.contentView() else {
+            continue;
+        };
+        let Some(superview) = (unsafe { content_view.superview() }) else {
+            continue;
+        };
+
+        // Find any previously inserted Helio glass view inside the window's theme frame.
+        let existing = superview.subviews().iter().find(|sub| {
+            sub.identifier()
+                .map(|id| id.to_string() == "helio.liquid-glass")
+                .unwrap_or(false)
+        });
+
+        if enabled {
+            win.setOpaque(false);
+            win.setBackgroundColor(Some(&NSColor::clearColor()));
+
+            // Match macOS vibrancy appearance to Helio's active theme (light vs Midnight dark).
+            let app_name = unsafe {
+                if dark {
+                    NSAppearanceNameVibrantDark
+                } else {
+                    NSAppearanceNameVibrantLight
+                }
+            };
+            if let Some(appearance) = NSAppearance::appearanceNamed(app_name) {
+                win.setAppearance(Some(&appearance));
+            }
+
+            let material = if dark {
+                NSVisualEffectMaterial::HUDWindow
+            } else {
+                NSVisualEffectMaterial::Popover
+            };
+
+            if let Some(view) = existing {
+                view.setHidden(false);
+                if let Ok(vev) = view.downcast::<NSVisualEffectView>() {
+                    vev.setMaterial(material);
+                    vev.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+                    vev.setState(NSVisualEffectState::Active);
+                }
+            } else {
+                let frame = content_view.frame();
+                let vev = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), frame);
+                vev.setIdentifier(Some(&glass_id));
+                vev.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+                vev.setMaterial(material);
+                vev.setState(NSVisualEffectState::Active);
+                vev.setAutoresizingMask(
+                    NSAutoresizingMaskOptions::ViewWidthSizable
+                        | NSAutoresizingMaskOptions::ViewHeightSizable,
+                );
+                superview.addSubview_positioned_relativeTo(
+                    &vev,
+                    NSWindowOrderingMode::Below,
+                    Some(&content_view),
+                );
+            }
+
+            // Let CPUI's IOSurface CALayer composite smoothly over the live hardware blur!
+            let opacity: f32 = if dark { 0.80 } else { 0.78 };
+            if let Some(root_layer) = content_view.layer() {
+                root_layer.setOpaque(false);
+                if let Some(sublayers) = unsafe { root_layer.sublayers() } {
+                    for sub in sublayers.iter() {
+                        sub.setOpaque(false);
+                        sub.setOpacity(opacity);
+                    }
+                }
+            }
+        } else {
+            win.setOpaque(true);
+            win.setAppearance(None);
+            if let Some(view) = existing {
+                view.setHidden(true);
+            }
+            if let Some(root_layer) = content_view.layer() {
+                root_layer.setOpaque(true);
+                if let Some(sublayers) = unsafe { root_layer.sublayers() } {
+                    for sub in sublayers.iter() {
+                        sub.setOpaque(true);
+                        sub.setOpacity(1.0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn apply_native_liquid_glass(_enabled: bool, _dark: bool) {}
+
+/// Hide all Helio windows to the background without quitting (keeps menu bar icon & hotkeys alive).
+#[cfg(target_os = "macos")]
+pub fn hide_windows_to_background() {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSApplication;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    for win in app.windows().iter() {
+        win.orderOut(None);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn hide_windows_to_background() {}
+
+/// Bring Helio's main window back to the front and focus it (works even after hiding to background).
+#[cfg(target_os = "macos")]
+pub fn show_and_activate_window() {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSApplication;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    for win in app.windows().iter() {
+        win.makeKeyAndOrderFront(None);
+    }
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn show_and_activate_window() {}
+
+/// Thread-safe helper: dispatch `show_and_activate_window()` onto macOS's main queue
+/// so a window hidden via `orderOut` pops back immediately even before CPUI redraws!
+#[cfg(target_os = "macos")]
+pub fn show_and_activate_window_async() {
+    use std::ffi::c_void;
+
+    unsafe extern "C" {
+        static _dispatch_main_q: c_void;
+        fn dispatch_async_f(
+            queue: *const c_void,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
+    }
+
+    extern "C" fn work(_: *mut c_void) {
+        show_and_activate_window();
+    }
+
+    unsafe {
+        dispatch_async_f(std::ptr::addr_of!(_dispatch_main_q), std::ptr::null_mut(), work);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn show_and_activate_window_async() {}
+
+/// Toggle macOS window floating level (`NSFloatingWindowLevel` = 3 vs normal = 0).
+#[cfg(target_os = "macos")]
+pub fn set_window_floating(floating: bool) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSFloatingWindowLevel, NSNormalWindowLevel};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let level = if floating {
+        NSFloatingWindowLevel
+    } else {
+        NSNormalWindowLevel
+    };
+    for win in app.windows().iter() {
+        win.setLevel(level);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_window_floating(_floating: bool) {}
+
+/// Resize and position Helio cleanly below the current mouse cursor (clamped inside screen visible frame)
+/// for true floating popover selection translation!
+#[cfg(target_os = "macos")]
+pub fn snap_floating_near_cursor(width: f64, height: f64) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSEvent, NSFloatingWindowLevel, NSScreen};
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let mouse = NSEvent::mouseLocation();
+    let app = NSApplication::sharedApplication(mtm);
+
+    // Find the screen containing the mouse cursor, or fall back to mainScreen.
+    let visible = NSScreen::screens(mtm)
+        .iter()
+        .find(|s| {
+            let f = s.frame();
+            mouse.x >= f.origin.x
+                && mouse.x <= f.origin.x + f.size.width
+                && mouse.y >= f.origin.y
+                && mouse.y <= f.origin.y + f.size.height
+        })
+        .or_else(|| NSScreen::mainScreen(mtm))
+        .map(|s| s.visibleFrame())
+        .unwrap_or(NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(1440.0, 900.0),
+        ));
+
+    // macOS screen coordinates have bottom-left origin: place popover 14pt below cursor without occluding selection!
+    let mut x = mouse.x - width * 0.25;
+    let mut y = mouse.y - height - 16.0;
+
+    let min_x = visible.origin.x + 12.0;
+    let max_x = visible.origin.x + visible.size.width - width - 12.0;
+    if max_x >= min_x {
+        x = x.clamp(min_x, max_x);
+    }
+    let min_y = visible.origin.y + 12.0;
+    let max_y = visible.origin.y + visible.size.height - height - 12.0;
+    if y < min_y {
+        // Flip above cursor if near bottom edge of screen
+        y = (mouse.y + 18.0).min(max_y.max(min_y));
+    }
+
+    let rect = NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
+    for win in app.windows().iter() {
+        win.setLevel(NSFloatingWindowLevel);
+        win.setFrame_display_animate(rect, true, false);
+        win.makeKeyAndOrderFront(None);
+    }
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn snap_floating_near_cursor(_width: f64, _height: f64) {}
+
+/// Thread-safe helper: dispatch `snap_floating_near_cursor(420, 320)` onto macOS's main queue
+/// so a background-hidden Helio pops right beside the cursor on `⌥D` before CPUI redraws!
+#[cfg(target_os = "macos")]
+pub fn snap_floating_near_cursor_async() {
+    use std::ffi::c_void;
+
+    unsafe extern "C" {
+        static _dispatch_main_q: c_void;
+        fn dispatch_async_f(
+            queue: *const c_void,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
+    }
+
+    extern "C" fn work(_: *mut c_void) {
+        snap_floating_near_cursor(420.0, 320.0);
+    }
+
+    unsafe {
+        dispatch_async_f(std::ptr::addr_of!(_dispatch_main_q), std::ptr::null_mut(), work);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn snap_floating_near_cursor_async() {}
+
+/// Smoothly resize Helio to full editorial dimensions without losing position on screen.
+#[cfg(target_os = "macos")]
+pub fn resize_window_to(width: f64, height: f64, floating: bool) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSFloatingWindowLevel, NSNormalWindowLevel};
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let level = if floating {
+        NSFloatingWindowLevel
+    } else {
+        NSNormalWindowLevel
+    };
+    for win in app.windows().iter() {
+        let cur = win.frame();
+        // Keep top-left anchored so resizing feels natural on macOS
+        let new_y = (cur.origin.y + cur.size.height - height).max(40.0);
+        let rect = NSRect::new(NSPoint::new(cur.origin.x, new_y), NSSize::new(width, height));
+        win.setLevel(level);
+        win.setFrame_display_animate(rect, true, false);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn resize_window_to(_width: f64, _height: f64, _floating: bool) {}
+
+/// Return the frontmost macOS application name natively via `NSWorkspace` (<0.5ms, zero subprocess).
+#[cfg(target_os = "macos")]
+pub fn frontmost_app_name() -> Option<String> {
+    use objc2_app_kit::NSWorkspace;
+
+    let ws = NSWorkspace::sharedWorkspace();
+    let app = ws.frontmostApplication()?;
+    let name = app.localizedName()?.to_string();
+    if name.trim().is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn frontmost_app_name() -> Option<String> {
+    None
+}
+
+/// Replace the selected text in the previously active macOS app with `text`:
+/// writes `text` to clipboard, hides Helio to return focus, then sends Cmd+V.
+pub fn replace_selection_with_text(text: &str) {
+    let cleaned = text.trim().to_string();
+    if cleaned.is_empty() {
+        return;
+    }
+    if let Ok(mut cb) = arboard::Clipboard::new() {
+        let _ = cb.set_text(&cleaned);
+    }
+    hide_windows_to_background();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(120));
+        let _ = Command::new("osascript")
+            .args([
+                "-e",
+                "tell application \"System Events\" to keystroke \"v\" using command down",
+            ])
+            .output();
+    });
+}
+
+/// Check whether any Helio window is currently visible on screen.
+#[cfg(target_os = "macos")]
+pub fn is_any_window_visible() -> bool {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSApplication;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return true;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    app.windows().iter().any(|w| w.isVisible())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_any_window_visible() -> bool {
+    true
+}
+
+/// Real-time macOS Accessibility permission check (`AXIsProcessTrusted`).
+#[cfg(target_os = "macos")]
+pub fn is_accessibility_granted() -> bool {
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXIsProcessTrusted() -> bool;
+    }
+    unsafe { AXIsProcessTrusted() }
+}
+
+/// Ask macOS to show its native Accessibility authorization prompt (also registers the current binary).
+#[cfg(target_os = "macos")]
+pub fn prompt_accessibility_permission() -> bool {
+    use std::ffi::c_void;
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        static kAXTrustedCheckOptionPrompt: *const c_void;
+        fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFBooleanTrue: *const c_void;
+        static kCFTypeDictionaryKeyCallBacks: c_void;
+        static kCFTypeDictionaryValueCallBacks: c_void;
+        fn CFDictionaryCreate(
+            allocator: *const c_void,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            num_values: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+    unsafe {
+        let keys = [kAXTrustedCheckOptionPrompt];
+        let values = [kCFBooleanTrue];
+        let dict = CFDictionaryCreate(
+            std::ptr::null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            1,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks,
+        );
+        let trusted = AXIsProcessTrustedWithOptions(dict);
+        if !dict.is_null() {
+            CFRelease(dict);
+        }
+        trusted
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_accessibility_granted() -> bool {
+    true
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn prompt_accessibility_permission() -> bool {
+    true
+}
+
+/// Real-time macOS Screen Recording check.
+/// Note: `CGPreflightScreenCaptureAccess()` caches `false` for the process lifetime on macOS,
+/// so after toggling Screen Recording ON in System Settings, restarting Helio is required.
+#[cfg(target_os = "macos")]
+pub fn is_screen_recording_granted() -> bool {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGPreflightScreenCaptureAccess() -> bool;
+    }
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+/// Relaunch the current Helio.app bundle cleanly so newly toggled macOS TCC permissions take effect.
+pub fn relaunch_self() {
+    if let Ok(exe) = std::env::current_exe() {
+        // Walk up from `Helio.app/Contents/MacOS/helio` to `Helio.app` if running from a bundle.
+        let bundle = exe
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("app"));
+
+        if let Some(app_path) = bundle {
+            let _ = Command::new("sh")
+                .args([
+                    "-c",
+                    &format!("sleep 0.35 && open -n {:?}", app_path.to_string_lossy()),
+                ])
+                .spawn();
+            std::process::exit(0);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_screen_recording_granted() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum PrivacyPane {
+    Accessibility,
+    ScreenCapture,
+    Automation,
+}
+
+/// Jump directly to the exact macOS System Settings -> Privacy & Security pane.
+pub fn open_privacy_settings(pane: PrivacyPane) {
+    let url = match pane {
+        PrivacyPane::Accessibility => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        }
+        PrivacyPane::ScreenCapture => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        }
+        PrivacyPane::Automation => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"
+        }
+    };
+    let _ = Command::new("open").arg(url).spawn();
+}
+
+/// Trigger macOS native Screen Capture permission prompt if not yet granted.
+#[cfg(target_os = "macos")]
+pub fn request_screen_recording_prompt() {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGRequestScreenCaptureAccess() -> bool;
+    }
+    unsafe {
+        let _ = CGRequestScreenCaptureAccess();
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn request_screen_recording_prompt() {}
+
+/// Trigger macOS System Events Automation consent dialog on demand.
+pub fn trigger_automation_prompt() {
+    let _ = Command::new("osascript")
+        .args(["-e", "tell application \"System Events\" to get name of first process"])
+        .spawn();
+}
+
+/// Grab currently selected text in the frontmost macOS app by:
+/// 1. Backing up clipboard text
+/// 2. Sending Cmd+C via macOS System Events (requires Accessibility permission for cross-app grab)
+/// 3. Reading the newly copied text
+/// 4. Restoring the original clipboard
+pub fn grab_selected_text() -> Option<String> {
+    let mut clipboard = arboard::Clipboard::new().ok()?;
+    let previous = clipboard.get_text().ok();
+
+    // Put a short sentinel so we can detect whether Cmd+C actually copied new selection.
+    let sentinel = format!(
+        "__helio_grab_{}__",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let _ = clipboard.set_text(&sentinel);
+
+    let _ = Command::new("osascript")
+        .args([
+            "-e",
+            "tell application \"System Events\" to keystroke \"c\" using command down",
+        ])
+        .output();
+
+    // Give the target app a brief moment to populate the pasteboard.
+    let mut grabbed = None;
+    for _ in 0..8 {
+        thread::sleep(Duration::from_millis(25));
+        if let Ok(cur) = clipboard.get_text() {
+            if cur != sentinel && !cur.trim().is_empty() {
+                grabbed = Some(cur);
+                break;
+            }
+        }
+    }
+
+    // Restore original clipboard content cleanly.
+    if let Some(prev) = previous {
+        let _ = clipboard.set_text(prev);
+    }
+
+    grabbed
+}
+
+/// Read current clipboard text directly (fallback if Accessibility permission isn't granted yet).
+pub fn read_clipboard_text() -> Option<String> {
+    let mut clipboard = arboard::Clipboard::new().ok()?;
+    let text = clipboard.get_text().ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Read an image currently stored on the system clipboard and encode it to PNG bytes for Vision OCR.
+pub fn read_clipboard_png() -> Result<Vec<u8>, String> {
+    let mut clipboard =
+        arboard::Clipboard::new().map_err(|e| format!("无法访问剪贴板: {e}"))?;
+    let img = clipboard
+        .get_image()
+        .map_err(|_| "剪贴板中暂无图片（可先用 ⌃⌘⇧4 截图到剪贴板）".to_string())?;
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, img.width as u32, img.height as u32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| format!("PNG 编码头失败: {e}"))?;
+        writer
+            .write_image_data(&img.bytes)
+            .map_err(|e| format!("PNG 编码像素失败: {e}"))?;
+    }
+    Ok(png_bytes)
+}
+
+/// Speak text using macOS built-in offline TTS (`/usr/bin/say`).
+/// Tracks only Helio's own child process so rapid clicks cancel cleanly with zero UI-thread stall.
+pub fn speak_offline(text: &str) {
+    static SAY_CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+    let cleaned = text.trim();
+    if cleaned.is_empty() {
+        return;
+    }
+
+    let lock = SAY_CHILD.get_or_init(|| Mutex::new(None));
+    if let Ok(mut slot) = lock.lock() {
+        if let Some(mut prev) = slot.take() {
+            let _ = prev.kill();
+            let _ = prev.try_wait();
+        }
+    }
+
+    let voice = if cleaned
+        .chars()
+        .any(|c| (0x3040..=0x30FF).contains(&(c as u32)))
+    {
+        "Kyoko"
+    } else if cleaned
+        .chars()
+        .any(|c| (0x4E00..=0x9FFF).contains(&(c as u32)))
+    {
+        "Tingting"
+    } else {
+        "Samantha"
+    };
+
+    if let Ok(child) = Command::new("say")
+        .args(["-v", voice, cleaned])
+        .spawn()
+        .or_else(|_| Command::new("say").arg(cleaned).spawn())
+    {
+        if let Ok(mut slot) = lock.lock() {
+            *slot = Some(child);
+        }
+    }
+}
+
+/// Interactive region screenshot using macOS native `screencapture -i -x`, returning PNG bytes.
+pub fn capture_region_png() -> Result<Vec<u8>, String> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!("helio_shot_{ts}.png"));
+
+    let status = Command::new("screencapture")
+        .args(["-i", "-x"])
+        .arg(&path)
+        .status()
+        .map_err(|e| format!("无法启动 macOS screencapture: {e}"))?;
+
+    if !status.success() || !path.exists() {
+        return Err("已取消截图".to_string());
+    }
+
+    let bytes = std::fs::read(&path).map_err(|e| format!("读取截图失败: {e}"))?;
+    let _ = std::fs::remove_file(&path);
+    if bytes.is_empty() {
+        return Err("未捕获到截图内容".to_string());
+    }
+    Ok(bytes)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OcrBlock {
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderBlock {
+    pub translated: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+fn find_vision_helper() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("helio-vision");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    let dev_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("assets")
+        .join("helio-vision");
+    if dev_path.is_file() {
+        return Some(dev_path);
+    }
+    None
+}
+
+/// Run macOS Apple Vision OCR (`VNRecognizeTextRequest`) on PNG bytes to extract text blocks + exact pixel rects.
+pub fn run_vision_ocr(png_bytes: &[u8]) -> Result<Vec<OcrBlock>, String> {
+    let helper = find_vision_helper().ok_or_else(|| "未找到 helio-vision 辅助组件".to_string())?;
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let img_path = std::env::temp_dir().join(format!("helio_ocr_{ts}.png"));
+    std::fs::write(&img_path, png_bytes).map_err(|e| format!("写入临时截图失败: {e}"))?;
+
+    let output = Command::new(helper)
+        .arg("ocr")
+        .arg(&img_path)
+        .output()
+        .map_err(|e| format!("运行 Apple Vision OCR 失败: {e}"))?;
+    let _ = std::fs::remove_file(&img_path);
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("Vision OCR 出错: {stderr}"));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str::<Vec<OcrBlock>>(stdout.trim())
+        .map_err(|e| format!("解析 OCR 坐标 JSON 失败: {e}"))
+}
+
+/// Render translated Chinese/target text directly over the original screenshot text boxes using CoreGraphics + CoreText.
+pub fn render_in_place_overlay(
+    orig_png: &[u8],
+    blocks: &[RenderBlock],
+) -> Result<Vec<u8>, String> {
+    let helper = find_vision_helper().ok_or_else(|| "未找到 helio-vision 辅助组件".to_string())?;
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = std::env::temp_dir();
+    let img_path = tmp.join(format!("helio_in_{ts}.png"));
+    let json_path = tmp.join(format!("helio_boxes_{ts}.json"));
+    let out_path = tmp.join(format!("helio_out_{ts}.png"));
+
+    std::fs::write(&img_path, orig_png).map_err(|e| format!("写入原图失败: {e}"))?;
+    let json = serde_json::to_string(blocks).map_err(|e| format!("序列化译文框失败: {e}"))?;
+    std::fs::write(&json_path, json).map_err(|e| format!("写入译文框失败: {e}"))?;
+
+    let output = Command::new(helper)
+        .arg("render")
+        .arg(&img_path)
+        .arg(&json_path)
+        .arg(&out_path)
+        .output()
+        .map_err(|e| format!("原位图译渲染失败: {e}"))?;
+
+    let _ = std::fs::remove_file(&img_path);
+    let _ = std::fs::remove_file(&json_path);
+
+    if !output.status.success() || !out_path.exists() {
+        let _ = std::fs::remove_file(&out_path);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("图片渲染错误: {stderr}"));
+    }
+
+    let rendered = std::fs::read(&out_path).map_err(|e| format!("读取渲染结果失败: {e}"))?;
+    let _ = std::fs::remove_file(&out_path);
+    Ok(rendered)
+}
+
+/// Save PNG bytes to the user's Desktop as `Helio-Shot-<timestamp>.png`.
+pub fn save_png_to_desktop(png_bytes: &[u8]) -> Result<String, String> {
+    let home = std::env::var_os("HOME").ok_or_else(|| "找不到用户主目录".to_string())?;
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let filename = format!("Helio-Translated-{ts}.png");
+    let path = PathBuf::from(home).join("Desktop").join(&filename);
+    std::fs::write(&path, png_bytes).map_err(|e| format!("保存图片失败: {e}"))?;
+    Ok(filename)
+}

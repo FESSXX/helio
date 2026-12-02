@@ -1,0 +1,30 @@
+[package]
+name = "helio"
+version = "0.1.0"
+edition = "2024"
+description = "Helio — Lightweight native macOS translator built with CPUI & Index-Translate"
+
+[dependencies]
+cpui = { version = "0.1.2", features = ["png"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+arboard = "3"
+global-hotkey = "0.7"
+tray-icon = "0.21"
+png = "0.18"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSString", "NSGeometry"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSWindow", "NSResponder", "NSToolbar", "NSEvent", "NSScreen", "NSWorkspace", "NSRunningApplication", "NSColor", "NSView", "NSVisualEffectView", "NSAppearance", "NSGraphics", "NSUserInterfaceItemIdentification"] }
+objc2-quartz-core = { version = "0.3", features = ["CALayer"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

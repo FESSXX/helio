@@ -1,0 +1,153 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+
+use crate::app::{DisplayMode, TranslateStyle};
+use crate::theme::{Density, PaletteId};
+use crate::translate::{DEFAULT_API_BASE, ModelChoice};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub palette: PaletteId,
+    pub liquid_glass: bool,
+    pub font_size: f64,
+    pub density: Density,
+    pub display_mode: DisplayMode,
+    pub hotkey_popup_mode: DisplayMode,
+    pub model: ModelChoice,
+    pub style: TranslateStyle,
+    pub auto_dict_card: bool,
+    pub hide_on_close: bool,
+    pub always_on_top: bool,
+    pub api_base: String,
+    pub api_key: String,
+    pub preset_rust_dev: bool,
+    pub preset_ai_paper: bool,
+    pub preset_jp_acg: bool,
+    pub blacklist_apps: Vec<String>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            palette: PaletteId::Sky,
+            liquid_glass: true,
+            font_size: 14.0,
+            density: Density::Standard,
+            display_mode: DisplayMode::Editorial,
+            hotkey_popup_mode: DisplayMode::Compact,
+            model: ModelChoice::Auto,
+            style: TranslateStyle::Natural,
+            auto_dict_card: true,
+            hide_on_close: true,
+            always_on_top: false,
+            api_base: DEFAULT_API_BASE.to_string(),
+            api_key: String::new(),
+            preset_rust_dev: true,
+            preset_ai_paper: false,
+            preset_jp_acg: false,
+            blacklist_apps: vec![
+                String::from("Terminal"),
+                String::from("iTerm2"),
+                String::from("Figma"),
+            ],
+        }
+    }
+}
+
+impl AppConfig {
+    pub const KNOWN_BLACKLIST_CANDIDATES: [&'static str; 6] = [
+        "Terminal",
+        "iTerm2",
+        "Visual Studio Code",
+        "Xcode",
+        "Figma",
+        "Warp",
+    ];
+
+    fn path() -> Option<PathBuf> {
+        let home = std::env::var_os("HOME")?;
+        Some(PathBuf::from(home).join(".config").join("helio").join("config.json"))
+    }
+
+    pub fn load() -> Self {
+        Self::path()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|raw| serde_json::from_str::<AppConfig>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let Some(path) = Self::path() else { return };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = fs::write(path, json);
+        }
+    }
+
+    pub fn merged_glossary(&self, custom: &str) -> String {
+        let mut parts = Vec::new();
+        if self.preset_rust_dev {
+            parts.push("crate:crate, trait:trait, lifetime:生命周期, borrow checker:借用检查器, zero-copy:零拷贝, GPU context:GPU 上下文, presentation buffer:显示缓冲区");
+        }
+        if self.preset_ai_paper {
+            parts.push("transformer:Transformer, attention:注意力机制, hallucination:幻觉, fine-tuning:微调, token:token, throughput:吞吐量, latency:延迟");
+        }
+        if self.preset_jp_acg {
+            parts.push("先輩:前辈, 異世界:异世界, 攻略:攻略, 推し:本命/推, 尊い:太戳了/尊");
+        }
+        if !custom.trim().is_empty() {
+            parts.push(custom.trim());
+        }
+        parts.join(", ")
+    }
+
+    pub fn toggle_blacklist(&mut self, app_name: &str) {
+        if let Some(pos) = self
+            .blacklist_apps
+            .iter()
+            .position(|x| x.eq_ignore_ascii_case(app_name))
+        {
+            self.blacklist_apps.remove(pos);
+        } else {
+            self.blacklist_apps.push(app_name.to_string());
+        }
+        self.save();
+    }
+
+    pub fn is_blacklisted(&self, app_name: &str) -> bool {
+        let low = app_name.trim().to_lowercase();
+        if low.is_empty() {
+            return false;
+        }
+        self.blacklist_apps
+            .iter()
+            .any(|b| low.contains(&b.to_lowercase()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_glossary_presets_and_blacklist() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.preset_rust_dev);
+        assert!(!cfg.preset_ai_paper);
+        let merged = cfg.merged_glossary("Helio:Helio");
+        assert!(merged.contains("borrow checker:借用检查器"));
+        assert!(merged.contains("Helio:Helio"));
+        assert!(!merged.contains("hallucination:幻觉"));
+
+        cfg.preset_ai_paper = true;
+        assert!(cfg.merged_glossary("").contains("hallucination:幻觉"));
+
+        assert!(cfg.is_blacklisted("Terminal"));
+        assert!(cfg.is_blacklisted("iTerm2"));
+        assert!(!cfg.is_blacklisted("Safari"));
+    }
+}
