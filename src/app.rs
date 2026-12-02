@@ -351,24 +351,37 @@ impl HelioApp {
         if self.dict_card.is_some() {
             return 336.0;
         }
-        if self.gloss_open && (!self.gloss_items.is_empty() || !self.gloss_clauses.is_empty()) {
-            return 364.0;
-        }
         let text = self.result.trim();
-        if text.is_empty() {
-            return 188.0;
-        }
-        // Estimate wrapped lines at ~364px inner width (CJK ~21 chars/line, Latin ~42 chars/line)
-        let mut lines: f64 = 0.0;
-        for para in text.lines() {
-            let mut units: f64 = 0.0;
-            for ch in para.chars() {
-                units += if ch.is_ascii() { 0.50 } else { 1.0 };
+        let mut lines: f64 = 1.0;
+        if !text.is_empty() {
+            lines = 0.0;
+            for para in text.lines() {
+                let mut units: f64 = 0.0;
+                for ch in para.chars() {
+                    units += if ch.is_ascii() { 0.50 } else { 1.0 };
+                }
+                lines += (units / 21.0).ceil().max(1.0);
             }
-            lines += (units / 21.0).ceil().max(1.0);
+        }
+        // Only add extra height for `逐词` when source wraps to multiple chip rows or clauses actually exist!
+        let mut gloss_extra = 0.0;
+        if self.gloss_open {
+            if !self.gloss_items.is_empty() {
+                let src_units: f64 = self
+                    .source
+                    .trim()
+                    .chars()
+                    .map(|c| if c.is_ascii() { 0.55 } else { 1.0 })
+                    .sum();
+                let chip_rows = (src_units / 18.0).ceil().max(1.0);
+                gloss_extra += (chip_rows - 1.0) * 28.0;
+            }
+            if !self.gloss_clauses.is_empty() {
+                gloss_extra += 34.0 + (self.gloss_clauses.len().min(3) as f64) * 56.0;
+            }
         }
         // Header 40 + source pill 34 + footer 40 + paddings 46 = ~160 fixed chrome
-        (162.0 + lines * 26.0).clamp(188.0, 364.0)
+        (162.0 + lines * 26.0 + gloss_extra).clamp(188.0, 368.0)
     }
 
     fn sync_compact_bubble_height(&mut self) {
@@ -2360,6 +2373,16 @@ impl HelioApp {
                                     config_dirty = true;
                                 }
                             });
+                            if ui
+                                .switch(
+                                    &mut self.config.show_in_dock,
+                                    "在程序坞（Dock）中显示应用图标（默认仅常驻顶部菜单栏）",
+                                )
+                                .changed()
+                            {
+                                macos::set_dock_icon_visible(self.config.show_in_dock);
+                                config_dirty = true;
+                            }
                         });
                 }
 
@@ -2956,6 +2979,7 @@ impl HelioApp {
                                     self.config.save();
                                     macos::set_window_opacity(1.0);
                                     macos::set_window_floating(false);
+                                    macos::set_dock_icon_visible(self.config.show_in_dock);
                                     selection_badge::set_enabled(self.config.auto_selection_icon);
                                     retheme = true;
                                     self.pending_toast = Some(String::from("已恢复全部默认设置"));
@@ -3356,6 +3380,7 @@ impl App for HelioApp {
             selection_badge::init(self.bridge.clone(), self.config.auto_selection_icon);
         }
         if !self.titlebar_applied {
+            macos::set_dock_icon_visible(self.config.show_in_dock);
             macos::apply_unified_titlebar();
             macos::apply_native_liquid_glass(
                 self.config.liquid_glass,

@@ -274,6 +274,28 @@ fn install_native_quit_and_reopen_handlers() {
 #[cfg(not(target_os = "macos"))]
 pub fn apply_unified_titlebar() {}
 
+/// Show or hide Helio's macOS Dock icon dynamically (`Accessory` = pure menu-bar app like Bob,
+/// `Regular` = standard Dock application).
+#[cfg(target_os = "macos")]
+pub fn set_dock_icon_visible(visible: bool) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let policy = if visible {
+        NSApplicationActivationPolicy::Regular
+    } else {
+        NSApplicationActivationPolicy::Accessory
+    };
+    let _ = app.setActivationPolicy(policy);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_dock_icon_visible(_visible: bool) {}
+
 /// Set real-time macOS window opacity (`0.65..=1.0`) via native `NSWindow::setAlphaValue`.
 #[cfg(target_os = "macos")]
 pub fn set_window_opacity(opacity: f64) {
