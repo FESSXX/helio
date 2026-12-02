@@ -682,7 +682,11 @@ impl SseStreamParser {
         }
         let delta = v
             .pointer("/choices/0/delta/content")
-            .and_then(|s| s.as_str());
+            .and_then(|s| s.as_str())
+            .or_else(|| {
+                v.pointer("/choices/0/message/content")
+                    .and_then(|s| s.as_str())
+            });
         if let Some(piece) = delta {
             if piece.contains("<think>") {
                 self.inside_think = true;
@@ -991,7 +995,13 @@ pub async fn fetch_word_gloss(
         "Index-Translate-35B-A3B"
     };
     let stripped =
-        request_chat_text(&client, api_base, api_key, model, &prompt, 2048, "精读解析").await?;
+        request_chat_text(&client, api_base, api_key, model, &prompt, 4096, "精读解析").await?;
+
+    if stripped.trim().is_empty() {
+        return Err(String::from(
+            "模型返回空内容（该模型可能开启了思考模式未输出正文，建议换用非思考模型或重试）",
+        ));
+    }
 
     // Primary: parse `{ "words": [...], "clauses": [...] }`
     let obj_slice = extract_json_slice(&stripped, '{', '}');

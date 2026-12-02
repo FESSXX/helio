@@ -386,6 +386,7 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
         let Some(text) = text_opt else {
             return;
         };
+        crate::macos::record_frontmost_target_app();
         let bridge_opt = BRIDGE_SLOT.lock().ok().and_then(|g| g.clone());
         if let Some(bridge) = bridge_opt {
             let cfg = crate::config::AppConfig::load();

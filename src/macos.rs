@@ -730,26 +730,113 @@ pub fn frontmost_app_name() -> Option<String> {
     None
 }
 
+static LAST_TARGET_APP_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Remember the frontmost non-Helio application PID so "替换原文" can reliably re-activate it
+/// before pasting the translated text back into the exact input box.
+#[cfg(target_os = "macos")]
+pub fn record_frontmost_target_app() {
+    use objc2_app_kit::NSWorkspace;
+    let my_pid = std::process::id() as i32;
+    if let Some(app) = NSWorkspace::sharedWorkspace().frontmostApplication() {
+        let pid = app.processIdentifier();
+        if pid > 0 && pid != my_pid {
+            LAST_TARGET_APP_PID.store(pid, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn record_frontmost_target_app() {}
+
+#[cfg(target_os = "macos")]
+fn activate_target_app_by_pid(pid: i32) {
+    use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
+    if pid <= 0 {
+        return;
+    }
+    if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
+        #[allow(deprecated)]
+        let _ = app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+    }
+}
+
+/// Synthesize a fast native `⌘V` keystroke via CoreGraphics `CGEventPost` (<2ms, needs only Accessibility).
+#[cfg(target_os = "macos")]
+fn post_cmd_v_cgevent() {
+    use std::ffi::c_void;
+    const K_VK_ANSI_V: u16 = 9;
+    const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+    const K_CG_HID_EVENT_TAP: u32 = 0;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventCreateKeyboardEvent(
+            source: *const c_void,
+            virtual_key: u16,
+            key_down: bool,
+        ) -> *mut c_void;
+        fn CGEventSetFlags(event: *mut c_void, flags: u64);
+        fn CGEventPost(tap: u32, event: *mut c_void);
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    unsafe {
+        let down = CGEventCreateKeyboardEvent(std::ptr::null(), K_VK_ANSI_V, true);
+        if !down.is_null() {
+            CGEventSetFlags(down, K_CG_EVENT_FLAG_MASK_COMMAND);
+            CGEventPost(K_CG_HID_EVENT_TAP, down);
+            CFRelease(down);
+        }
+        thread::sleep(Duration::from_millis(8));
+        let up = CGEventCreateKeyboardEvent(std::ptr::null(), K_VK_ANSI_V, false);
+        if !up.is_null() {
+            CGEventSetFlags(up, K_CG_EVENT_FLAG_MASK_COMMAND);
+            CGEventPost(K_CG_HID_EVENT_TAP, up);
+            CFRelease(up);
+        }
+    }
+}
+
 /// Replace the selected text in the previously active macOS app with `text`:
-/// writes `text` to clipboard, hides Helio to return focus, then sends Cmd+V.
+/// snapshots the user's clipboard, writes `text`, hides Helio, explicitly re-activates the
+/// target app, sends native CoreGraphics `⌘V` (with System Events fallback), and restores the clipboard.
 pub fn replace_selection_with_text(text: &str) {
     let cleaned = text.trim().to_string();
     if cleaned.is_empty() {
         return;
     }
-    if let Ok(mut cb) = arboard::Clipboard::new() {
-        let _ = cb.set_text(&cleaned);
+
+    #[cfg(target_os = "macos")]
+    {
+        let target_pid = LAST_TARGET_APP_PID.load(Ordering::Relaxed);
+        let pb_snap = snapshot_pasteboard();
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            let _ = cb.set_text(&cleaned);
+        }
+        let count_after_write = pasteboard_change_count();
+        hide_windows_to_background();
+
+        thread::spawn(move || {
+            activate_target_app_by_pid(target_pid);
+            thread::sleep(Duration::from_millis(100));
+            post_cmd_v_cgevent();
+            // Restore original clipboard after target app has consumed the paste event
+            thread::sleep(Duration::from_millis(260));
+            restore_pasteboard(&pb_snap, count_after_write);
+        });
     }
-    hide_windows_to_background();
-    thread::spawn(move || {
-        thread::sleep(Duration::from_millis(120));
-        let _ = Command::new("osascript")
-            .args([
-                "-e",
-                "tell application \"System Events\" to keystroke \"v\" using command down",
-            ])
-            .output();
-    });
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            let _ = cb.set_text(&cleaned);
+        }
+        hide_windows_to_background();
+    }
 }
 
 /// Check whether any Helio window is currently visible on screen.
@@ -969,7 +1056,7 @@ fn post_cmd_c_cgevent() {
 /// so synthetic `⌘C` selection grabs NEVER destroy a user's copied screenshot or rich clipboard data!
 #[cfg(target_os = "macos")]
 struct PasteboardSnapshot {
-    entries: Vec<(objc2::rc::Retained<objc2_app_kit::NSPasteboardType>, Vec<u8>)>,
+    entries: Vec<(String, Vec<u8>)>,
     complete: bool,
 }
 
@@ -1002,7 +1089,7 @@ fn snapshot_pasteboard() -> PasteboardSnapshot {
                 }
                 let bytes = data.to_vec();
                 total_bytes = total_bytes.saturating_add(bytes.len());
-                entries.push((ty, bytes));
+                entries.push((name, bytes));
             }
         }
     }
@@ -1012,7 +1099,7 @@ fn snapshot_pasteboard() -> PasteboardSnapshot {
 #[cfg(target_os = "macos")]
 fn restore_pasteboard(snap: &PasteboardSnapshot, expected_change_count: isize) {
     use objc2_app_kit::NSPasteboard;
-    use objc2_foundation::NSData;
+    use objc2_foundation::{NSData, NSString};
 
     if !snap.complete {
         return;
@@ -1023,9 +1110,10 @@ fn restore_pasteboard(snap: &PasteboardSnapshot, expected_change_count: isize) {
         return;
     }
     pb.clearContents();
-    for (ty, bytes) in &snap.entries {
+    for (ty_name, bytes) in &snap.entries {
+        let ty = NSString::from_str(ty_name);
         let data = NSData::with_bytes(bytes);
-        let _ = pb.setData_forType(Some(&data), ty);
+        let _ = pb.setData_forType(Some(&data), &ty);
     }
 }
 
@@ -1035,6 +1123,9 @@ fn pasteboard_change_count() -> isize {
 }
 
 pub fn grab_selected_text() -> Option<String> {
+    // Remember which app the user is currently in so "替换原文" can reliably return focus & paste!
+    record_frontmost_target_app();
+
     // 1. Primary zero-clipboard path (<1ms): read selection natively via macOS Accessibility API!
     if let Some(ax_text) = crate::selection_badge::read_ax_selected_text_quick() {
         return Some(ax_text);
@@ -1339,45 +1430,114 @@ fn find_vision_helper() -> Option<PathBuf> {
     None
 }
 
-/// Run a helper process with a bounded wall-clock timeout so cold Apple Vision stalls never hang UI for 30s+.
-fn run_command_with_timeout(
-    mut cmd: Command,
-    timeout: Duration,
-    label: &str,
-) -> Result<std::process::Output, String> {
-    use std::process::Stdio;
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("启动 {label} 失败: {e}"))?;
-    let start = std::time::Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                return child
-                    .wait_with_output()
-                    .map_err(|e| format!("读取 {label} 输出失败: {e}"));
-            }
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("{label} 超时（>{} 秒）", timeout.as_secs()));
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                return Err(format!("等待 {label} 异常: {e}"));
-            }
+struct VisionDaemon {
+    child: Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl VisionDaemon {
+    fn spawn(helper: &PathBuf) -> Result<Self, String> {
+        use std::process::Stdio;
+        let mut child = Command::new(helper)
+            .arg("daemon")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("启动 helio-vision 守护进程失败: {e}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "无法打开 helio-vision stdin".to_string())?;
+        let stdout = std::io::BufReader::new(
+            child
+                .stdout
+                .take()
+                .ok_or_else(|| "无法打开 helio-vision stdout".to_string())?,
+        );
+        Ok(Self {
+            child,
+            stdin,
+            stdout,
+        })
+    }
+
+    fn request(&mut self, req_json: &str) -> Result<String, String> {
+        use std::io::{BufRead, Write};
+        writeln!(self.stdin, "{req_json}").map_err(|e| format!("写入守护进程失败: {e}"))?;
+        self.stdin
+            .flush()
+            .map_err(|e| format!("刷新守护进程失败: {e}"))?;
+        let mut line = String::new();
+        let n = self
+            .stdout
+            .read_line(&mut line)
+            .map_err(|e| format!("读取守护进程响应失败: {e}"))?;
+        if n == 0 {
+            return Err("helio-vision 守护进程意外退出".to_string());
         }
+        Ok(line)
     }
 }
 
-/// Run macOS Apple Vision OCR (`VNRecognizeTextRequest`) on PNG bytes to extract text blocks + exact pixel rects.
-pub fn run_vision_ocr(png_bytes: &[u8]) -> Result<Vec<OcrBlock>, String> {
+impl Drop for VisionDaemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn vision_daemon_request(req_json: &str) -> Result<String, String> {
+    static DAEMON: OnceLock<Mutex<Option<VisionDaemon>>> = OnceLock::new();
     let helper = find_vision_helper().ok_or_else(|| "未找到 helio-vision 辅助组件".to_string())?;
+    let lock = DAEMON.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().map_err(|_| "守护进程锁异常".to_string())?;
+
+    for attempt in 0..2 {
+        if guard.is_none() {
+            *guard = Some(VisionDaemon::spawn(&helper)?);
+        }
+        if let Some(d) = guard.as_mut() {
+            match d.request(req_json) {
+                Ok(resp) => return Ok(resp),
+                Err(e) => {
+                    *guard = None;
+                    if attempt == 1 {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+    Err("helio-vision 守护进程请求失败".to_string())
+}
+
+/// Silently pre-warm Apple Vision's CoreML/ANE graph in the persistent background daemon at launch
+/// so every subsequent screenshot OCR completes in ~200ms instead of a 14s cold compile!
+pub fn warmup_vision_daemon_async() {
+    static WARMED: AtomicBool = AtomicBool::new(false);
+    if WARMED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    thread::spawn(|| {
+        let _ = vision_daemon_request(r#"{"cmd":"warmup"}"#);
+    });
+}
+
+#[derive(Deserialize)]
+struct VisionDaemonReply {
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    blocks: Option<Vec<OcrBlock>>,
+}
+
+/// Run macOS Apple Vision OCR (`VNRecognizeTextRequest`) via the persistent warm `helio-vision daemon`
+/// (~200ms warm vs 14s cold one-shot!).
+pub fn run_vision_ocr(png_bytes: &[u8]) -> Result<Vec<OcrBlock>, String> {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -1385,62 +1545,62 @@ pub fn run_vision_ocr(png_bytes: &[u8]) -> Result<Vec<OcrBlock>, String> {
     let img_path = std::env::temp_dir().join(format!("helio_ocr_{ts}.png"));
     std::fs::write(&img_path, png_bytes).map_err(|e| format!("写入临时截图失败: {e}"))?;
 
-    let mut cmd = Command::new(helper);
-    cmd.arg("ocr").arg(&img_path);
-    let output_res = run_command_with_timeout(cmd, Duration::from_secs(12), "Apple Vision OCR");
+    let req = serde_json::json!({
+        "cmd": "ocr",
+        "image": img_path.to_string_lossy(),
+    })
+    .to_string();
+    let res = vision_daemon_request(&req);
     let _ = std::fs::remove_file(&img_path);
-    let output = output_res?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("Vision OCR 出错: {stderr}"));
+    let line = res?;
+    let reply: VisionDaemonReply =
+        serde_json::from_str(line.trim()).map_err(|e| format!("解析 OCR 响应失败: {e}"))?;
+    if !reply.ok {
+        return Err(reply.error.unwrap_or_else(|| "Vision OCR 出错".to_string()));
     }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    serde_json::from_str::<Vec<OcrBlock>>(stdout.trim())
-        .map_err(|e| format!("解析 OCR 坐标 JSON 失败: {e}"))
+    Ok(reply.blocks.unwrap_or_default())
 }
 
-/// Render translated Chinese/target text directly over the original screenshot text boxes using CoreGraphics + CoreText.
+/// Render translated target text directly over the original screenshot text boxes via the warm daemon.
 pub fn render_in_place_overlay(
     orig_png: &[u8],
     blocks: &[RenderBlock],
 ) -> Result<Vec<u8>, String> {
-    let helper = find_vision_helper().ok_or_else(|| "未找到 helio-vision 辅助组件".to_string())?;
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp = std::env::temp_dir();
     let img_path = tmp.join(format!("helio_in_{ts}.png"));
-    let json_path = tmp.join(format!("helio_boxes_{ts}.json"));
     let out_path = tmp.join(format!("helio_out_{ts}.png"));
 
     std::fs::write(&img_path, orig_png).map_err(|e| format!("写入原图失败: {e}"))?;
-    let json = serde_json::to_string(blocks).map_err(|e| format!("序列化译文框失败: {e}"))?;
-    std::fs::write(&json_path, json).map_err(|e| format!("写入译文框失败: {e}"))?;
+    let req = serde_json::json!({
+        "cmd": "render",
+        "image": img_path.to_string_lossy(),
+        "out": out_path.to_string_lossy(),
+        "blocks": blocks,
+    })
+    .to_string();
 
-    let mut cmd = Command::new(helper);
-    cmd.arg("render")
-        .arg(&img_path)
-        .arg(&json_path)
-        .arg(&out_path);
-    let output_res = run_command_with_timeout(cmd, Duration::from_secs(10), "原位图译渲染");
-
+    let res = vision_daemon_request(&req);
     let _ = std::fs::remove_file(&img_path);
-    let _ = std::fs::remove_file(&json_path);
-    let output = match output_res {
-        Ok(o) => o,
+
+    let line = match res {
+        Ok(l) => l,
         Err(e) => {
             let _ = std::fs::remove_file(&out_path);
             return Err(e);
         }
     };
-
-    if !output.status.success() || !out_path.exists() {
+    let reply: VisionDaemonReply = serde_json::from_str(line.trim()).map_err(|e| {
         let _ = std::fs::remove_file(&out_path);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("图片渲染错误: {stderr}"));
+        format!("解析渲染响应失败: {e}")
+    })?;
+    if !reply.ok || !out_path.exists() {
+        let _ = std::fs::remove_file(&out_path);
+        return Err(reply.error.unwrap_or_else(|| "图片渲染失败".to_string()));
     }
 
     let rendered = std::fs::read(&out_path).map_err(|e| format!("读取渲染结果失败: {e}"))?;

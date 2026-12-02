@@ -383,7 +383,6 @@ struct ScreenshotSession {
     rendered_png: Option<Vec<u8>>,
     ocr_blocks: Vec<macos::OcrBlock>,
     view: ScreenshotViewMode,
-    zoomed: bool,
     result: String,
     status: String,
     error_msg: Option<String>,
@@ -403,7 +402,6 @@ impl ScreenshotSession {
             rendered_png: None,
             ocr_blocks: Vec::new(),
             view: ScreenshotViewMode::InPlace,
-            zoomed: false,
             result: String::new(),
             status: String::new(),
             error_msg: None,
@@ -998,7 +996,6 @@ impl HelioApp {
         self.shot.rendered_preview = None;
         self.shot.rendered_png = None;
         self.shot.ocr_blocks.clear();
-        self.shot.zoomed = false;
         let ocr_provider = self.config.ocr_provider;
         self.shot.view = if ocr_provider == OcrProvider::VisionLlm {
             ScreenshotViewMode::TextCompare
@@ -2552,37 +2549,28 @@ impl HelioApp {
                         }
                     };
 
-                    // Compact info bar: exact captured dimensions + OCR block count + zoom toggle
-                    ui.row().w_fill().items_center().gap(8).children(|ui| {
-                        if let Some((pw, ph)) = self.shot.orig_dims {
-                            ui.badge(format!("{pw} × {ph} px"));
-                        }
-                        if !self.shot.ocr_blocks.is_empty() {
-                            ui.badge(format!("识别 {} 处文字", self.shot.ocr_blocks.len()));
-                        } else if self.shot.streaming {
-                            ui.text("正在定位并翻译图中文字…").text_sm().muted();
-                        }
-                        ui.spacer();
-                        let zoom_label = if self.shot.zoomed {
-                            "适应窗口"
-                        } else {
-                            "放大细看"
-                        };
-                        if ui.button(zoom_label).ghost().small().clicked() {
-                            self.shot.zoomed = !self.shot.zoomed;
-                        }
-                    });
+                    // Compact info bar: exact captured dimensions + OCR block count
+                    if self.shot.orig_dims.is_some()
+                        || !self.shot.ocr_blocks.is_empty()
+                        || self.shot.streaming
+                    {
+                        ui.row().w_fill().items_center().gap(8).children(|ui| {
+                            if let Some((pw, ph)) = self.shot.orig_dims {
+                                ui.badge(format!("{pw} × {ph} px"));
+                            }
+                            if !self.shot.ocr_blocks.is_empty() {
+                                ui.badge(format!("识别 {} 处文字", self.shot.ocr_blocks.len()));
+                            } else if self.shot.streaming {
+                                ui.text("正在定位并翻译图中文字…").text_sm().muted();
+                            }
+                        });
+                    }
 
                     if let Some((bmp, disp_w, disp_h)) = active_bmp {
-                        let fit_scale = if *disp_w > avail_img_w && *disp_w > 1.0 {
+                        let scale = if *disp_w > avail_img_w && *disp_w > 1.0 {
                             avail_img_w / *disp_w
                         } else {
                             1.0
-                        };
-                        let scale = if self.shot.zoomed {
-                            (fit_scale * 1.45).min(avail_img_w * 1.45 / (*disp_w).max(1.0))
-                        } else {
-                            fit_scale
                         };
                         ui.column()
                             .w_fill()
@@ -4381,6 +4369,7 @@ impl App for HelioApp {
         if self.tray.is_none() {
             self.tray = HelioTray::init(self.bridge.clone());
             selection_badge::init(self.bridge.clone(), self.config.auto_selection_icon);
+            macos::warmup_vision_daemon_async();
         }
         if !self.titlebar_applied {
             let is_compact = self.display_mode == DisplayMode::Compact;
