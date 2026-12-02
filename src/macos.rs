@@ -7,22 +7,79 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Turn every Helio NSWindow into a clean transparent-titlebar Full-Size Content View window.
 /// Deliberately avoids attaching a dummy empty `NSToolbar` (which on macOS 26/27 expands the system
-/// titlebar hit-test region to ~52pt and swallows clicks on top rail/header controls!).
+/// titlebar hit-test region to ~52pt) AND explicitly triggers a real `NSWindow` frame resize on the
+/// next main-queue tick so `winit` emits `WindowEvent::Resized` and CPUI's `CALayer` / `IOSurface`
+/// align 1:1 with `WinitView` pointer coordinates (preventing a 28pt vertical click offset!).
 #[cfg(target_os = "macos")]
 pub fn apply_unified_titlebar() {
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSApplication, NSWindowStyleMask, NSWindowTitleVisibility};
+    use std::ffi::c_void;
+
+    unsafe extern "C" {
+        static _dispatch_main_q: c_void;
+        fn dispatch_async_f(
+            queue: *const c_void,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
+    }
+
+    extern "C" fn sync_window_size(_: *mut c_void) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        for win in app.windows().iter() {
+            if !win.styleMask().contains(NSWindowStyleMask::Titled) {
+                continue;
+            }
+            let mut f = win.frame();
+            f.size.height += 1.0;
+            win.setFrame_display_animate(f, false, false);
+            f.size.height -= 1.0;
+            win.setFrame_display_animate(f, true, false);
+        }
+    }
 
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
     let app = NSApplication::sharedApplication(mtm);
+    let mut modified = false;
     for win in app.windows().iter() {
         let mask = win.styleMask();
+        if !mask.contains(NSWindowStyleMask::Titled) {
+            continue;
+        }
         if !mask.contains(NSWindowStyleMask::FullSizeContentView) {
+            let before_frame = win.frame();
+            let before_content = win.contentRectForFrameRect(before_frame);
+            let titlebar_h = (before_frame.size.height - before_content.size.height).max(0.0);
+
             win.setStyleMask(mask | NSWindowStyleMask::FullSizeContentView);
             win.setTitlebarAppearsTransparent(true);
             win.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+            // Shrink outer frame by exact OS titlebar height so contentView keeps its exact
+            // logical size and CPUI's CALayer aligns 1:1 with pointer coordinates immediately.
+            if titlebar_h > 0.5 && before_frame.size.height > titlebar_h + 100.0 {
+                let mut f = before_frame;
+                f.size.height -= titlebar_h;
+                f.origin.y += titlebar_h;
+                win.setFrame_display_animate(f, true, false);
+            }
+            modified = true;
+        }
+    }
+    if modified {
+        // Run once more on the next run-loop tick after `winit` finishes showing the window
+        // so `WindowEvent::Resized` is 100% guaranteed to sync CPUI's CALayer bounds.
+        unsafe {
+            dispatch_async_f(
+                std::ptr::addr_of!(_dispatch_main_q),
+                std::ptr::null_mut(),
+                sync_window_size,
+            );
         }
     }
 }
@@ -34,7 +91,7 @@ pub fn apply_unified_titlebar() {}
 #[cfg(target_os = "macos")]
 pub fn set_window_opacity(opacity: f64) {
     use objc2::MainThreadMarker;
-    use objc2_app_kit::NSApplication;
+    use objc2_app_kit::{NSApplication, NSWindowStyleMask};
 
     let Some(mtm) = MainThreadMarker::new() else {
         return;
@@ -42,6 +99,9 @@ pub fn set_window_opacity(opacity: f64) {
     let alpha = opacity.clamp(0.65, 1.0);
     let app = NSApplication::sharedApplication(mtm);
     for win in app.windows().iter() {
+        if !win.styleMask().contains(NSWindowStyleMask::Titled) {
+            continue;
+        }
         win.setAlphaValue(alpha);
     }
 }
@@ -64,6 +124,7 @@ pub fn apply_native_liquid_glass(_enabled: bool, _dark: bool) {
     use objc2::MainThreadMarker;
     use objc2_app_kit::{
         NSAppearanceCustomization, NSApplication, NSUserInterfaceItemIdentification,
+        NSWindowStyleMask,
     };
 
     let Some(mtm) = MainThreadMarker::new() else {
@@ -71,6 +132,9 @@ pub fn apply_native_liquid_glass(_enabled: bool, _dark: bool) {
     };
     let app = NSApplication::sharedApplication(mtm);
     for win in app.windows().iter() {
+        if !win.styleMask().contains(NSWindowStyleMask::Titled) {
+            continue;
+        }
         win.setOpaque(true);
         win.setAppearance(None);
         if let Some(content_view) = win.contentView() {
@@ -105,13 +169,16 @@ pub fn apply_native_liquid_glass(_enabled: bool, _dark: bool) {}
 #[cfg(target_os = "macos")]
 pub fn hide_windows_to_background() {
     use objc2::MainThreadMarker;
-    use objc2_app_kit::NSApplication;
+    use objc2_app_kit::{NSApplication, NSWindowStyleMask};
 
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
     let app = NSApplication::sharedApplication(mtm);
     for win in app.windows().iter() {
+        if !win.styleMask().contains(NSWindowStyleMask::Titled) {
+            continue;
+        }
         win.orderOut(None);
     }
 }
@@ -123,13 +190,16 @@ pub fn hide_windows_to_background() {}
 #[cfg(target_os = "macos")]
 pub fn show_and_activate_window() {
     use objc2::MainThreadMarker;
-    use objc2_app_kit::NSApplication;
+    use objc2_app_kit::{NSApplication, NSWindowStyleMask};
 
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
     let app = NSApplication::sharedApplication(mtm);
     for win in app.windows().iter() {
+        if !win.styleMask().contains(NSWindowStyleMask::Titled) {
+            continue;
+        }
         win.makeKeyAndOrderFront(None);
     }
     #[allow(deprecated)]
@@ -170,7 +240,9 @@ pub fn show_and_activate_window_async() {}
 #[cfg(target_os = "macos")]
 pub fn set_window_floating(floating: bool) {
     use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSFloatingWindowLevel, NSNormalWindowLevel};
+    use objc2_app_kit::{
+        NSApplication, NSFloatingWindowLevel, NSNormalWindowLevel, NSWindowStyleMask,
+    };
 
     let Some(mtm) = MainThreadMarker::new() else {
         return;
@@ -182,6 +254,9 @@ pub fn set_window_floating(floating: bool) {
         NSNormalWindowLevel
     };
     for win in app.windows().iter() {
+        if !win.styleMask().contains(NSWindowStyleMask::Titled) {
+            continue;
+        }
         win.setLevel(level);
     }
 }
@@ -194,7 +269,9 @@ pub fn set_window_floating(_floating: bool) {}
 #[cfg(target_os = "macos")]
 pub fn snap_floating_near_cursor(width: f64, height: f64) {
     use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSEvent, NSFloatingWindowLevel, NSScreen};
+    use objc2_app_kit::{
+        NSApplication, NSEvent, NSFloatingWindowLevel, NSScreen, NSWindowStyleMask,
+    };
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
     let Some(mtm) = MainThreadMarker::new() else {
@@ -238,6 +315,9 @@ pub fn snap_floating_near_cursor(width: f64, height: f64) {
 
     let rect = NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
     for win in app.windows().iter() {
+        if !win.styleMask().contains(NSWindowStyleMask::Titled) {
+            continue;
+        }
         win.setLevel(NSFloatingWindowLevel);
         win.setFrame_display_animate(rect, true, false);
         win.makeKeyAndOrderFront(None);
@@ -280,7 +360,9 @@ pub fn snap_floating_near_cursor_async() {}
 #[cfg(target_os = "macos")]
 pub fn resize_window_to(width: f64, height: f64, floating: bool) {
     use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSFloatingWindowLevel, NSNormalWindowLevel};
+    use objc2_app_kit::{
+        NSApplication, NSFloatingWindowLevel, NSNormalWindowLevel, NSWindowStyleMask,
+    };
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
     let Some(mtm) = MainThreadMarker::new() else {
@@ -293,6 +375,9 @@ pub fn resize_window_to(width: f64, height: f64, floating: bool) {
         NSNormalWindowLevel
     };
     for win in app.windows().iter() {
+        if !win.styleMask().contains(NSWindowStyleMask::Titled) {
+            continue;
+        }
         let cur = win.frame();
         // Keep top-left anchored so resizing feels natural on macOS
         let new_y = (cur.origin.y + cur.size.height - height).max(40.0);
