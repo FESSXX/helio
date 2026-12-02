@@ -8,15 +8,39 @@
   <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-Lightweight native macOS selection & screenshot translator written in pure **Rust** with [CPUI](https://crates.io/crates/cpui) and powered by Bilibili's open [Index-Translate](https://github.com/bilibili/Index-Translate) API (plus any OpenAI-compatible endpoint).
+Lightweight native macOS **selection, screenshot OCR, and document translator** written in pure **Rust** with [CPUI](https://crates.io/crates/cpui) and a tiny native Swift helper (`Apple Vision` + `PDFKit`). Supports **Bilibili Index-Translate** (default free endpoint), **Zhipu BigModel Free** (`glm-4.7-flash`), and **any OpenAI-compatible API**.
 
 ## Highlights
 
-- **Pure Rust, Zero WebView**: ~6.4 MB release binary, 0% idle CPU, crisp 100% opaque CPU rendering with real-time macOS window opacity (`70%–100%`), 5 high-contrast themes, and smooth CPUI sliding tab animations.
-- **Cursor-Snapping Floating Selection Translation (`⌥D`)**: Grabs selected text across apps (with clipboard backup/restore & per-app blacklist), pops a floating bubble directly below your mouse cursor, supports Pin Always-on-Top and one-click **Replace Selection (`⌘V`)**.
-- **In-Place Word Highlight + Short-Sentence Breakdown**: Hover any word directly on the original sentence for instant gloss tooltips; click to lock highlight with an anchored mini dictionary popover (IPA/Hiragana, offline TTS, star to vocabulary, or one-click full dictionary card), paired with clean structural clause breakdown underneath.
-- **In-Place Screenshot Text Replacement (`⌥S` & Paste Image)**: Native Apple Vision OCR (`swift/helio_vision.swift`) locates text boxes, batch-translates via Index-Translate JSON preservation, and re-renders translated text directly over the original image with adaptive edge background sampling via CoreText (`原位换字 / 看原图 / 图译对照`, plus Save to Desktop).
-- **Menu Bar Companion & Persistence**: Stays quietly in the macOS menu bar on window close; saves themes, glossary presets (Rust/Frontend, AI/Papers, Japanese ACG), app blacklist, translation history, and vocabulary book under `~/.config/helio/`.
+- **Pure Rust, Zero WebView, ~32 MB Idle Footprint**: ~7.0 MB release binary, 0% idle CPU, native macOS Liquid Glass vibrancy (`NSVisualEffectView`), real-time window opacity (`70%–100%`), 5 high-contrast themes, and automatic idle memory trimming.
+- **Unified Translate Workspace (`⌘1`) — Text, Selection, Screenshot OCR & Smart Clipboard**:
+  - **Cross-App Selection (`⌥D`)**: Non-destructively grabs selected text (preserves clipboard via `changeCount` + app blacklist), snapping a compact floating bubble near your cursor or opening the full editorial sheet.
+  - **Silent In-Place Translate & Replace (`⌥R`)**: Translates selected text directly in the active app and replaces it in place via native CoreGraphics `⌘V` — never pops up a window or steals focus, and preserves your clipboard.
+  - **High-Accuracy Screenshot OCR (`⌥S`)**: On-demand persistent Apple Vision daemon (`~200 ms` warm OCR, auto-reaped after 3 min idle) with 2× upscaling for small UI text. Feeds recognized text directly into the unified Translate workspace (drops PNG RAM immediately) so OCR results gain word gloss, style switching, glossary constraints, vocab starring, and history.
+  - **Smart Text/Image Clipboard**: Clicking **Clipboard** automatically OCR-translates screenshots or translates plain/rich text.
+- **Streaming Word-by-Word Highlight + Clause Breakdown**:
+  - Live SSE line-by-line gloss streams words as they arrive (~1s to first word, auto-disabling slow hidden thinking chains on DeepSeek/Qwen/Bailian/GLM hybrid models) with an in-memory 0 ms LRU cache.
+  - Hover any word directly on the original sentence for instant gloss tooltips; click to lock highlight with an anchored mini dictionary popover (IPA/Hiragana, offline TTS, star to vocab, or full dictionary card), plus structural clause breakdown below.
+- **Native Document Translation (`⌘2`) — `MD / TXT / SRT / VTT / DOCX / PDF`**:
+  - Global Finder drag-and-drop onto Helio (or native macOS file picker), concurrent paragraph translation with live progress bar, pause/resume, single-segment retry, and bilingual / target-only export.
+  - **Markdown**: Preserves YAML frontmatter, fenced code blocks, headings, lists, blockquotes, and tables.
+  - **Word (`.docx`)**: Pure-Rust XML `<w:t>` run rewriting preserves 100% of original styles, fonts, tables, and embedded images.
+  - **Subtitles (`.srt` / `.vtt`)**: Preserves cue numbering and timestamps verbatim for bilingual or target-only subtitles.
+  - **PDF**: Reuses macOS native `PDFKit` (zero extra binary bloat) with smart hyphenation & paragraph reflow, exporting clean bilingual or target-only Markdown.
+- **Flexible Engines, TTS & Local Persistence**:
+  - Supports **Bilibili Index-Translate**, **Zhipu BigModel Free**, and **Custom OpenAI-compatible** providers; includes offline macOS `say` TTS, OpenAI TTS, glossary presets, translation history (`⌘3`), and vocabulary book (`⌘4`) stored locally in `~/.config/helio/`.
+
+## Shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `⌥D` | Global cross-app selection translate |
+| `⌥R` | Silent direct translate & replace selected text in place |
+| `⌥S` | Region screenshot OCR & streaming translation |
+| `⌘↩` | Translate immediately |
+| `⌘⇧C` | Copy current translation |
+| `⌘1` / `⌘2` / `⌘3` / `⌘4` / `⌘,` | Switch Translate / Documents / History / Vocab / Settings |
+| `Esc` | Hide compact floating bubble to background |
 
 ## Build & Package (macOS)
 
@@ -24,18 +48,9 @@ Lightweight native macOS selection & screenshot translator written in pure **Rus
 # Run unit tests
 cargo test
 
-# Build release binary, compile native Swift Vision helper, and bundle dist/Helio.app
+# Build release binary, compile native Swift Vision + PDFKit helper, and bundle dist/Helio.app
 bash scripts/bundle_macos.sh
 
 # Launch
 open dist/Helio.app
 ```
-
-## Shortcuts
-
-- `⌥D` — Global cross-app selection translate
-- `⌥S` — Global region screenshot & in-place text replacement
-- `⌘↩` — Translate immediately
-- `⌘⇧C` — Copy current translation
-- `⌘1` / `⌘2` / `⌘3` / `⌘4` / `⌘,` — Switch Translate / Screenshot / History / Vocab / Settings
-- `Esc` — Hide compact floating bubble to background
