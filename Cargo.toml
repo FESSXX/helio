@@ -21,7 +21,7 @@ png = "0.18"
 objc2 = "0.6"
 block2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSString", "NSGeometry"] }
-objc2-app-kit = { version = "0.3", features = ["block2", "NSApplication", "NSWindow", "NSPanel", "NSButton", "NSResponder", "NSToolbar", "NSEvent", "NSScreen", "NSWorkspace", "NSRunningApplication", "NSColor", "NSView", "NSImage", "NSImageView", "NSControl", "NSVisualEffectView", "NSAppearance", "NSGraphics", "NSUserInterfaceItemIdentification"] }
+objc2-app-kit = { version = "0.3", features = ["block2", "NSApplication", "NSWindow", "NSPanel", "NSButton", "NSCursor", "NSResponder", "NSToolbar", "NSEvent", "NSScreen", "NSWorkspace", "NSRunningApplication", "NSColor", "NSView", "NSImage", "NSImageView", "NSControl", "NSVisualEffectView", "NSAppearance", "NSGraphics", "NSUserInterfaceItemIdentification"] }
 objc2-quartz-core = { version = "0.3", features = ["CALayer"] }
 
 [profile.release]
