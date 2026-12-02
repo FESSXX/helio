@@ -108,8 +108,8 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
         static MAIN_HANDLES: RefCell<Option<MainHandles>> = const { RefCell::new(None) };
     }
 
-    // Create the crisp 34x34 non-activating floating badge panel.
-    let badge_size = 34.0_f64;
+    // Create the sleek 30x30 non-activating floating badge panel.
+    let badge_size = 30.0_f64;
     let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(badge_size, badge_size));
     let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
     let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
@@ -134,22 +134,22 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
             | NSWindowCollectionBehavior::IgnoresCycle,
     );
 
-    // Content view: native macOS frosted glass halo (`NSVisualEffectView`) + 28x28 chibi icon.
+    // Content view: native macOS frosted glass halo (`NSVisualEffectView`) + 24x24 chibi icon.
     let content = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), rect);
     content.setMaterial(NSVisualEffectMaterial::Popover);
     content.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
     content.setState(NSVisualEffectState::Active);
     content.setWantsLayer(true);
     if let Some(layer) = content.layer() {
-        layer.setCornerRadius(10.0);
+        layer.setCornerRadius(9.0);
         layer.setMasksToBounds(true);
     }
 
     let png_bytes: &[u8] = include_bytes!("../assets/tray_icon.png");
     let ns_data = NSData::with_bytes(png_bytes);
     if let Some(img) = NSImage::initWithData(NSImage::alloc(), &ns_data) {
-        let icon_rect = NSRect::new(NSPoint::new(3.0, 3.0), NSSize::new(28.0, 28.0));
-        img.setSize(NSSize::new(28.0, 28.0));
+        let icon_rect = NSRect::new(NSPoint::new(3.0, 3.0), NSSize::new(24.0, 24.0));
+        img.setSize(NSSize::new(24.0, 24.0));
         let iv = NSImageView::initWithFrame(NSImageView::alloc(mtm), icon_rect);
         iv.setImage(Some(&img));
         iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
@@ -172,8 +172,8 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
             let Some(handles) = borrow.as_ref() else {
                 return;
             };
-            let w = 34.0;
-            let h = 34.0;
+            let w = 30.0;
+            let h = 30.0;
             let visible = NSScreen::screens(mtm)
                 .iter()
                 .find(|s| {
@@ -190,17 +190,19 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
                     NSSize::new(1440.0, 900.0),
                 ));
 
-            let mut x = cursor.0 + 12.0;
-            let mut y = cursor.1 - h - 12.0;
+            // Place snugly just above-right of cursor (+8pt right, +8pt up) so mouse travel is minimal
+            // and it never blocks the next line being read; flip below/left automatically near edges.
+            let mut x = cursor.0 + 8.0;
+            let mut y = cursor.1 + 8.0;
             let min_x = visible.origin.x + 8.0;
             let max_x = visible.origin.x + visible.size.width - w - 8.0;
             let min_y = visible.origin.y + 8.0;
             let max_y = visible.origin.y + visible.size.height - h - 8.0;
             if x > max_x {
-                x = (cursor.0 - w - 12.0).max(min_x);
+                x = (cursor.0 - w - 8.0).max(min_x);
             }
-            if y < min_y {
-                y = (cursor.1 + 16.0).min(max_y.max(min_y));
+            if y > max_y {
+                y = (cursor.1 - h - 10.0).max(min_y);
             }
             x = x.clamp(min_x, max_x.max(min_x));
             y = y.clamp(min_y, max_y.max(min_y));
@@ -228,6 +230,95 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
         });
     }
 
+    /// Dynamically checks if current mouse location is inside the visible floating badge panel
+    /// (with a generous 3pt grace margin), avoiding stale `windowNumber() == -1` before first show.
+    fn is_cursor_inside_badge() -> bool {
+        if !BADGE_VISIBLE.load(Ordering::SeqCst) {
+            return false;
+        }
+        let loc = NSEvent::mouseLocation();
+        MAIN_HANDLES.with(|cell| {
+            let borrow = cell.borrow();
+            let Some(handles) = borrow.as_ref() else {
+                return false;
+            };
+            let f = handles.panel.frame();
+            let pad = 3.0;
+            loc.x >= f.origin.x - pad
+                && loc.x <= f.origin.x + f.size.width + pad
+                && loc.y >= f.origin.y - pad
+                && loc.y <= f.origin.y + f.size.height + pad
+        })
+    }
+
+    /// Dynamically checks if an NSEvent targets our floating badge panel.
+    fn is_event_for_badge(ev: &NSEvent) -> bool {
+        if !BADGE_VISIBLE.load(Ordering::SeqCst) {
+            return false;
+        }
+        if is_cursor_inside_badge() {
+            return true;
+        }
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        let Some(ev_win) = ev.window(mtm) else {
+            return false;
+        };
+        let ev_num = ev_win.windowNumber();
+        MAIN_HANDLES.with(|cell| {
+            let borrow = cell.borrow();
+            borrow
+                .as_ref()
+                .map(|h| h.panel.windowNumber() == ev_num)
+                .unwrap_or(false)
+        })
+    }
+
+    /// Atomically handles a click on the floating badge (guaranteed to run at most once per show,
+    /// whether macOS delivers the click via localMonitor or globalMonitor).
+    fn trigger_badge_click() {
+        if !BADGE_VISIBLE.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        SHOW_GEN.fetch_add(1, Ordering::SeqCst);
+        let cached = PENDING_BADGE
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take().and_then(|p| p.text));
+        MAIN_HANDLES.with(|cell| {
+            let borrow = cell.borrow();
+            if let Some(handles) = borrow.as_ref() {
+                handles.panel.orderOut(None);
+            }
+        });
+
+        let bridge_opt = BRIDGE_SLOT.lock().ok().and_then(|g| g.clone());
+        if let Some(bridge) = bridge_opt {
+            thread::spawn(move || {
+                // 1. Use AX text already captured at mouse-up (0ms)
+                // 2. Retry AXSelectedText once more (in case browser AX finished hydrating)
+                // 3. Fall back to instant native CGEvent Cmd+C with clipboard backup/restore
+                let text = cached
+                    .or_else(|| match read_ax_selected_text() {
+                        AxSelection::Text(t) => Some(t),
+                        _ => None,
+                    })
+                    .or_else(crate::macos::grab_selected_text);
+
+                if let Some(t) = text {
+                    let cfg = crate::config::AppConfig::load();
+                    if cfg.hotkey_popup_mode == crate::app::DisplayMode::Compact {
+                        crate::macos::snap_floating_near_cursor_async();
+                    } else {
+                        crate::macos::show_and_activate_window_async();
+                    }
+                    bridge.push(crate::app::AsyncEvent::HotkeyGrabbedText(t));
+                }
+            });
+        }
+    }
+
     extern "C" fn main_show_cb(_: *mut std::ffi::c_void) {
         let info = PENDING_BADGE
             .lock()
@@ -243,17 +334,7 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
     }
 
     fn dispatch_main(f: extern "C" fn(*mut std::ffi::c_void)) {
-        unsafe extern "C" {
-            static _dispatch_main_q: std::ffi::c_void;
-            fn dispatch_async_f(
-                queue: *const std::ffi::c_void,
-                context: *mut std::ffi::c_void,
-                work: extern "C" fn(*mut std::ffi::c_void),
-            );
-        }
-        unsafe {
-            dispatch_async_f(std::ptr::addr_of!(_dispatch_main_q), std::ptr::null_mut(), f);
-        }
+        dispatch_on_main(f);
     }
 
     // Track left mouse down position & timestamp to recognize drag selections cleanly.
@@ -263,37 +344,11 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
     static DRAG_STATE: Mutex<DragState> = Mutex::new(DragState { down_at: None });
 
     // Local monitor: catches clicks directly on our non-activating floating badge panel!
-    let panel_num = panel.windowNumber();
     let local_block = RcBlock::new(move |ev_ptr: NonNull<NSEvent>| -> *mut NSEvent {
         let ev: &NSEvent = unsafe { ev_ptr.as_ref() };
-        if ev.r#type() == NSEventType::LeftMouseDown {
-            let is_our_badge = MainThreadMarker::new()
-                .and_then(|mtm| ev.window(mtm))
-                .map(|w| w.windowNumber() == panel_num)
-                .unwrap_or(false);
-            if is_our_badge {
-                let cached = PENDING_BADGE
-                    .lock()
-                    .ok()
-                    .and_then(|mut g| g.take().and_then(|p| p.text));
-                hide_panel_on_main();
-                let bridge_opt = BRIDGE_SLOT.lock().ok().and_then(|g| g.clone());
-                if let Some(bridge) = bridge_opt {
-                    thread::spawn(move || {
-                        let text = cached.or_else(crate::macos::grab_selected_text);
-                        if let Some(t) = text {
-                            let cfg = crate::config::AppConfig::load();
-                            if cfg.hotkey_popup_mode == crate::app::DisplayMode::Compact {
-                                crate::macos::snap_floating_near_cursor_async();
-                            } else {
-                                crate::macos::show_and_activate_window_async();
-                            }
-                            bridge.push(crate::app::AsyncEvent::HotkeyGrabbedText(t));
-                        }
-                    });
-                }
-                return std::ptr::null_mut();
-            }
+        if ev.r#type() == NSEventType::LeftMouseDown && is_event_for_badge(ev) {
+            trigger_badge_click();
+            return std::ptr::null_mut();
         }
         ev_ptr.as_ptr()
     });
@@ -312,6 +367,10 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
         match ty {
             NSEventType::LeftMouseDown => {
                 if BADGE_VISIBLE.load(Ordering::SeqCst) {
+                    if is_cursor_inside_badge() {
+                        trigger_badge_click();
+                        return;
+                    }
                     hide_panel_on_main();
                 }
                 if !ENABLED.load(Ordering::Relaxed) {
@@ -342,9 +401,15 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
                     let dy = (loc.y - dy0).abs();
                     let dist = (dx * dx + dy * dy).sqrt();
                     let elapsed = t0.elapsed();
-                    if dist >= 10.0 && elapsed < Duration::from_millis(2500) {
+                    // Sensitive enough for short words (6pt) when AX confirms selection
+                    if dist >= 6.0 && elapsed < Duration::from_millis(2600) {
                         is_drag = true;
-                        if dx >= 20.0 && dy <= 110.0 && elapsed < Duration::from_millis(1800) {
+                        // Clean horizontal/multi-line text selection drag for non-AX fallback apps
+                        if dx >= 14.0
+                            && dy <= 100.0
+                            && dx >= dy * 0.65
+                            && elapsed < Duration::from_millis(2000)
+                        {
                             is_clean_text_drag = true;
                         }
                     }
@@ -369,9 +434,9 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
                 let seq = SHOW_GEN.fetch_add(1, Ordering::SeqCst) + 1;
                 let cursor = (loc.x, loc.y);
 
-                // Probe AXSelectedText off-thread after a tiny 45ms settle delay so the app updates selection.
+                // Probe AXSelectedText off-thread after a snappy 30ms settle delay.
                 thread::spawn(move || {
-                    thread::sleep(Duration::from_millis(45));
+                    thread::sleep(Duration::from_millis(30));
                     if SHOW_GEN.load(Ordering::SeqCst) != seq || !ENABLED.load(Ordering::Relaxed) {
                         return;
                     }
@@ -380,8 +445,6 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
                         AxSelection::Text(t) => Some(Some(t)),
                         AxSelection::Empty => None,
                         AxSelection::UnsupportedOrNonText(is_non_text_control) => {
-                            // For apps that don't expose AXSelectedText (e.g. Canvas / WeChat / Electron without AX),
-                            // still show the floating button on clear text-selection drags or double-clicks!
                             if !is_non_text_control && (is_clean_text_drag || is_multi_click) {
                                 Some(None)
                             } else {
@@ -406,8 +469,8 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
                     }
                     dispatch_main(main_show_cb);
 
-                    // Auto-hide after 5 seconds if the user ignores the floating icon.
-                    thread::sleep(Duration::from_secs(5));
+                    // Auto-hide after 4.5 seconds if the user ignores the floating icon.
+                    thread::sleep(Duration::from_millis(4500));
                     if SHOW_GEN.load(Ordering::SeqCst) == seq && BADGE_VISIBLE.load(Ordering::SeqCst)
                     {
                         dispatch_main(main_hide_cb);

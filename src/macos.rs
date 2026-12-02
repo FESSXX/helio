@@ -602,6 +602,46 @@ pub fn trigger_automation_prompt() {
 /// 2. Sending Cmd+C via macOS System Events (requires Accessibility permission for cross-app grab)
 /// 3. Reading the newly copied text
 /// 4. Restoring the original clipboard
+/// Synthesize a fast native `⌘C` keystroke via CoreGraphics `CGEventPost` (<2ms, no osascript).
+#[cfg(target_os = "macos")]
+fn post_cmd_c_cgevent() {
+    use std::ffi::c_void;
+    const K_VK_ANSI_C: u16 = 8;
+    const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+    const K_CG_HID_EVENT_TAP: u32 = 0;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventCreateKeyboardEvent(
+            source: *const c_void,
+            virtual_key: u16,
+            key_down: bool,
+        ) -> *mut c_void;
+        fn CGEventSetFlags(event: *mut c_void, flags: u64);
+        fn CGEventPost(tap: u32, event: *mut c_void);
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    unsafe {
+        let down = CGEventCreateKeyboardEvent(std::ptr::null(), K_VK_ANSI_C, true);
+        if !down.is_null() {
+            CGEventSetFlags(down, K_CG_EVENT_FLAG_MASK_COMMAND);
+            CGEventPost(K_CG_HID_EVENT_TAP, down);
+            CFRelease(down);
+        }
+        thread::sleep(Duration::from_millis(8));
+        let up = CGEventCreateKeyboardEvent(std::ptr::null(), K_VK_ANSI_C, false);
+        if !up.is_null() {
+            CGEventSetFlags(up, K_CG_EVENT_FLAG_MASK_COMMAND);
+            CGEventPost(K_CG_HID_EVENT_TAP, up);
+            CFRelease(up);
+        }
+    }
+}
+
 pub fn grab_selected_text() -> Option<String> {
     let mut clipboard = arboard::Clipboard::new().ok()?;
     let previous = clipboard.get_text().ok();
@@ -616,21 +656,36 @@ pub fn grab_selected_text() -> Option<String> {
     );
     let _ = clipboard.set_text(&sentinel);
 
-    let _ = Command::new("osascript")
-        .args([
-            "-e",
-            "tell application \"System Events\" to keystroke \"c\" using command down",
-        ])
-        .output();
+    // Primary: instant native CoreGraphics Cmd+C (<2ms, needs only Accessibility permission).
+    #[cfg(target_os = "macos")]
+    post_cmd_c_cgevent();
 
-    // Give the target app a brief moment to populate the pasteboard.
     let mut grabbed = None;
     for _ in 0..8 {
-        thread::sleep(Duration::from_millis(25));
+        thread::sleep(Duration::from_millis(20));
         if let Ok(cur) = clipboard.get_text() {
             if cur != sentinel && !cur.trim().is_empty() {
                 grabbed = Some(cur);
                 break;
+            }
+        }
+    }
+
+    // Fallback: AppleScript System Events in case CGEvent was blocked by app security rules.
+    if grabbed.is_none() {
+        let _ = Command::new("osascript")
+            .args([
+                "-e",
+                "tell application \"System Events\" to keystroke \"c\" using command down",
+            ])
+            .output();
+        for _ in 0..6 {
+            thread::sleep(Duration::from_millis(25));
+            if let Ok(cur) = clipboard.get_text() {
+                if cur != sentinel && !cur.trim().is_empty() {
+                    grabbed = Some(cur);
+                    break;
+                }
             }
         }
     }
