@@ -819,38 +819,44 @@ impl HelioApp {
         liquid_glass: bool,
         glass: GlassTokens,
     ) -> bool {
-        let mut clicked = false;
+        let theme = ui.theme();
+        let icon_color = if active {
+            theme.foreground
+        } else {
+            theme.muted_foreground
+        };
+        let hover_bg = if liquid_glass {
+            glass.pill_hover
+        } else {
+            theme.surface.alpha(0.55)
+        };
+
+        // Single clean interactive container (ZERO nested button -> ZERO double hover background!)
         let wrap = ui
             .column()
             .size(36, 36)
             .center()
-            .rounded(if liquid_glass { 12 } else { 10 });
+            .rounded(if liquid_glass { 11 } else { 10 });
         let wrap = if active {
             if liquid_glass {
                 wrap.bg(glass.pill_bg)
                     .border(1.0, glass.pill_rim)
-                    .shadow(12, 3, glass.pill_shadow)
+                    .shadow(10, 3, glass.pill_shadow)
             } else {
                 wrap.bg_surface().shadow_sm()
             }
-        } else if liquid_glass {
-            wrap.hover(|s| s.bg(glass.pill_hover))
         } else {
-            wrap
+            wrap.hover(|s| s.bg(hover_bg))
         };
-        wrap.children(|ui| {
-            let btn = ui
-                .button(label)
-                .icon(icon)
-                .icon_only()
-                .ghost()
-                .small()
-                .tooltip(label);
-            if btn.clicked() {
-                clicked = true;
-            }
+
+        let (_, resp) = wrap.children_with_response(|ui| {
+            ui.icon(icon).size(17).text_color(icon_color);
         });
-        clicked
+        if resp.hovered() {
+            ui.set_cursor(CursorIcon::Pointer);
+        }
+        ui.tooltip(&resp, label);
+        resp.clicked()
     }
 
     fn render_icon_rail(&mut self, ui: &mut Ui<'_>) {
@@ -957,7 +963,6 @@ impl HelioApp {
                     if ui
                         .button("朗读")
                         .icon(IconName::Volume)
-                        .outline()
                         .small()
                         .clicked()
                     {
@@ -1017,18 +1022,18 @@ impl HelioApp {
                             .text_sm()
                             .muted();
                         ui.flow().gap(8).children(|ui| {
-                            if ui.button("试译：英文长句").outline().small().clicked() {
+                            if ui.button("试译：英文长句").small().clicked() {
                                 self.source = String::from(
                                     "Zero-context CPU rendering keeps idle power draw near zero, avoiding ephemeral GPU allocations.",
                                 );
                                 self.gloss_open = true;
                                 self.start_translation();
                             }
-                            if ui.button("词典：ephemeral").outline().small().clicked() {
+                            if ui.button("词典：ephemeral").small().clicked() {
                                 self.source = String::from("ephemeral");
                                 self.start_translation();
                             }
-                            if ui.button("试译：日语").outline().small().clicked() {
+                            if ui.button("试译：日语").small().clicked() {
                                 self.source = String::from(
                                     "今日はとてもいい天気ですね。午後は公園を散歩しましょう。",
                                 );
@@ -1639,7 +1644,7 @@ impl HelioApp {
                         .p(28)
                         .gap(10)
                         .bg_muted()
-                        .rounded(12)
+                        .rounded(10)
                         .items_center()
                         .children(|ui| {
                             if let Some(icon) = &self.app_icon {
@@ -1673,7 +1678,7 @@ impl HelioApp {
                             .w_fill()
                             .p(10)
                             .bg_muted()
-                            .rounded(11)
+                            .rounded(10)
                             .items_center()
                             .children(|ui| {
                                 ui.image(bmp).size(max_w, disp_h);
@@ -1689,7 +1694,7 @@ impl HelioApp {
                             .p(16)
                             .gap(8)
                             .bg_muted()
-                            .rounded(11)
+                            .rounded(10)
                             .children(|ui| {
                                 if self.result.is_empty() {
                                     ui.text("正在识别并翻译截图中的文字…").muted();
@@ -1715,7 +1720,7 @@ impl HelioApp {
                     .muted();
                 ui.spacer();
                 if let Some(png) = self.screenshot_rendered_png.clone() {
-                    if ui.button("保存译图到桌面").outline().small().clicked() {
+                    if ui.button("保存译图到桌面").small().clicked() {
                         match macos::save_png_to_desktop(&png) {
                             Ok(name) => {
                                 self.pending_toast = Some(format!("已保存到桌面：{name}"));
@@ -1729,7 +1734,6 @@ impl HelioApp {
                 if ui
                     .button("复制译文")
                     .icon(IconName::Copy)
-                    .outline()
                     .small()
                     .clicked()
                 {
@@ -1789,7 +1793,7 @@ impl HelioApp {
                         .w_fill()
                         .p(20)
                         .bg_muted()
-                        .rounded(11)
+                        .rounded(10)
                         .children(|ui| {
                             ui.text("暂无翻译记录。每次划词或输入翻译完成后，会自动保存在本地 ~/.config/helio/history.json。")
                                 .text_sm()
@@ -1814,6 +1818,7 @@ impl HelioApp {
                     } else {
                         for (orig_idx, item) in &filtered {
                             let is_starred = self.vocab.contains(&item.source);
+                            let hover_bg = ui.theme().secondary;
                             let mut action_handled = false;
                             let (_, resp) = ui
                                 .column()
@@ -1822,6 +1827,7 @@ impl HelioApp {
                                 .gap(6)
                                 .bg_muted()
                                 .rounded(10)
+                                .hover(|s| s.bg(hover_bg))
                                 .children_with_response(|ui| {
                                     ui.row().w_fill().items_center().gap(6).children(|ui| {
                                         ui.badge(&item.target_lang);
@@ -1959,7 +1965,7 @@ impl HelioApp {
                         .w_fill()
                         .p(20)
                         .bg_muted()
-                        .rounded(11)
+                        .rounded(10)
                         .children(|ui| {
                             ui.text("暂无收藏词条。在翻译页点「收藏 ☆」即可保存在 ~/.config/helio/vocab.json。")
                                 .text_sm()
@@ -2057,7 +2063,7 @@ impl HelioApp {
                         .p(16)
                         .gap(10)
                         .bg_muted()
-                        .rounded(11)
+                        .rounded(10)
                         .children(|ui| {
                             ui.heading("晴空淡雅主题");
                             ui.row().gap(10).items_center().children(|ui| {
@@ -2100,7 +2106,7 @@ impl HelioApp {
                         .p(16)
                         .gap(10)
                         .bg_muted()
-                        .rounded(11)
+                        .rounded(10)
                         .children(|ui| {
                             ui.heading("字号与呼吸密度");
                             ui.row().w_fill().gap(12).items_center().children(|ui| {
@@ -2135,7 +2141,7 @@ impl HelioApp {
                         .p(16)
                         .gap(10)
                         .bg_muted()
-                        .rounded(11)
+                        .rounded(10)
                         .children(|ui| {
                             ui.heading("显示与划词行为");
                             ui.row().w_fill().gap(12).items_center().children(|ui| {
@@ -2193,7 +2199,7 @@ impl HelioApp {
                         .p(14)
                         .gap(8)
                         .bg_muted()
-                        .rounded(11)
+                        .rounded(10)
                         .children(|ui| {
                             ui.heading("场景术语库预设（翻译时自动注入约束）");
                             if ui
@@ -2230,7 +2236,7 @@ impl HelioApp {
                         .p(14)
                         .gap(8)
                         .bg_muted()
-                        .rounded(11)
+                        .rounded(10)
                         .children(|ui| {
                             ui.heading("应用黑名单（以下前台应用中按 ⌥D 自动忽略）");
                             ui.flow().gap(8).children(|ui| {
@@ -2244,7 +2250,7 @@ impl HelioApp {
                                     let btn = if active {
                                         ui.button(label).primary().small()
                                     } else {
-                                        ui.button(label).outline().small()
+                                        ui.button(label).small()
                                     };
                                     if btn.clicked() {
                                         self.config.toggle_blacklist(app_name);
@@ -2258,7 +2264,7 @@ impl HelioApp {
                         .p(16)
                         .gap(8)
                         .bg_muted()
-                        .rounded(11)
+                        .rounded(10)
                         .children(|ui| {
                             ui.heading("翻译引擎 (OpenAI 兼容)");
                             ui.row().w_fill().gap(12).items_center().children(|ui| {
@@ -2328,7 +2334,7 @@ impl HelioApp {
                         .p(14)
                         .gap(6)
                         .bg_muted()
-                        .rounded(11)
+                        .rounded(10)
                         .children(|ui| {
                             ui.row().w_fill().items_center().gap(8).children(|ui| {
                                 ui.heading("1. 辅助功能（用于 ⌥D 跨应用划词抓取）");
@@ -2350,7 +2356,7 @@ impl HelioApp {
                                     self.perm_accessibility =
                                         macos::prompt_accessibility_permission();
                                 }
-                                if ui.button("打开辅助功能设置").outline().small().clicked() {
+                                if ui.button("打开辅助功能设置").small().clicked() {
                                     macos::open_privacy_settings(macos::PrivacyPane::Accessibility);
                                 }
                             });
@@ -2361,7 +2367,7 @@ impl HelioApp {
                         .p(14)
                         .gap(6)
                         .bg_muted()
-                        .rounded(11)
+                        .rounded(10)
                         .children(|ui| {
                             ui.row().w_fill().items_center().gap(8).children(|ui| {
                                 ui.heading("2. 屏幕录制（用于 ⌥S 截图翻译）");
@@ -2380,7 +2386,7 @@ impl HelioApp {
                                     macos::request_screen_recording_prompt();
                                     macos::open_privacy_settings(macos::PrivacyPane::ScreenCapture);
                                 }
-                                if ui.button("重启 Helio 使生效").outline().small().clicked() {
+                                if ui.button("重启 Helio 使生效").small().clicked() {
                                     macos::relaunch_self();
                                 }
                             });
@@ -2391,14 +2397,14 @@ impl HelioApp {
                         .p(14)
                         .gap(6)
                         .bg_muted()
-                        .rounded(11)
+                        .rounded(10)
                         .children(|ui| {
                             ui.heading("3. 自动化 · System Events（辅助触发 ⌘C 取词）");
                             ui.text("自动备份剪贴板 → 模拟 ⌘C → 读取并立刻还原剪贴板，不会覆盖你原本复制的内容。")
                                 .text_sm()
                                 .muted();
                             ui.row().pt(4).gap(8).children(|ui| {
-                                if ui.button("弹出系统授权框").outline().small().clicked() {
+                                if ui.button("弹出系统授权框").small().clicked() {
                                     macos::trigger_automation_prompt();
                                     self.pending_toast =
                                         Some(String::from("请在系统弹窗中点击「允许」"));

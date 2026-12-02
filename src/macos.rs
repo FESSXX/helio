@@ -118,8 +118,8 @@ pub fn apply_native_liquid_glass(enabled: bool, dark: bool) {
                 );
             }
 
-            // Let CPUI's IOSurface CALayer composite smoothly over the live hardware blur!
-            let opacity: f32 = if dark { 0.80 } else { 0.78 };
+            // Let CPUI's IOSurface CALayer composite cleanly over the live hardware blur (no double-alpha washout)
+            let opacity: f32 = if dark { 0.84 } else { 0.82 };
             if let Some(root_layer) = content_view.layer() {
                 root_layer.setOpaque(false);
                 if let Some(sublayers) = unsafe { root_layer.sublayers() } {
