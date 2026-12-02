@@ -1161,6 +1161,24 @@ fn is_edit_copy_menu_enabled() -> bool {
     }
 }
 
+/// Fast (<1ms) non-invasive AX selection read for `⌥D` hotkey — never touches the clipboard.
+#[cfg(target_os = "macos")]
+pub fn read_ax_selected_text_quick() -> Option<String> {
+    if !crate::macos::is_accessibility_granted() {
+        return None;
+    }
+    let _ = hydrate_focused_app_ax_and_window_frame();
+    match read_ax_selection_with_bounds() {
+        AxSelection::Text { text, .. } if !text.trim().is_empty() => Some(text),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn read_ax_selected_text_quick() -> Option<String> {
+    None
+}
+
 /// Read `AXSelectedText` AND its screen bounding box (`AXSelectedTextRange` → `AXBoundsForRange`)
 /// from the focused UI element in <1ms without modifying the clipboard.
 #[cfg(target_os = "macos")]

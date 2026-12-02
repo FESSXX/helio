@@ -70,10 +70,16 @@ impl HelioTray {
                     thread::spawn(move || match crate::macos::capture_region_png() {
                         Ok(png_bytes) => {
                             crate::macos::show_and_activate_window_async();
-                            b.push(AsyncEvent::ScreenshotCaptured { png_bytes });
+                            b.push(AsyncEvent::ScreenshotCaptured {
+                                capture_gen: 0,
+                                png_bytes,
+                            });
                         }
                         Err(msg) => {
-                            b.push(AsyncEvent::ScreenshotCancelled(msg));
+                            b.push(AsyncEvent::ScreenshotCancelled {
+                                capture_gen: 0,
+                                message: msg,
+                            });
                         }
                     });
                 } else if ev.id == id_history {

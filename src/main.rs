@@ -89,8 +89,8 @@ fn setup_global_hotkeys(bridge: Arc<SharedBridge>) -> Option<GlobalHotKeyManager
                         continue;
                     }
                 }
-                let grabbed = macos::grab_selected_text().or_else(macos::read_clipboard_text);
-                if let Some(text) = grabbed {
+                // Only translate actively selected text — NEVER silently fall back to old clipboard text!
+                if let Some(text) = macos::grab_selected_text() {
                     if cfg.hotkey_popup_mode == app::DisplayMode::Compact {
                         macos::snap_floating_near_cursor_async();
                     } else {
@@ -99,6 +99,9 @@ fn setup_global_hotkeys(bridge: Arc<SharedBridge>) -> Option<GlobalHotKeyManager
                     bridge.push(AsyncEvent::HotkeyGrabbedText(text));
                 } else {
                     macos::show_and_activate_window_async();
+                    bridge.push(AsyncEvent::ToastMessage(String::from(
+                        "未检测到选中文字（如需翻译剪贴板内容，请点击「剪贴板」按钮）",
+                    )));
                 }
             } else if event.id == id_screenshot {
                 // Capture screenshot directly from background thread even if main window is hidden!
@@ -106,10 +109,16 @@ fn setup_global_hotkeys(bridge: Arc<SharedBridge>) -> Option<GlobalHotKeyManager
                 thread::spawn(move || match macos::capture_region_png() {
                     Ok(png_bytes) => {
                         macos::show_and_activate_window_async();
-                        b.push(AsyncEvent::ScreenshotCaptured { png_bytes });
+                        b.push(AsyncEvent::ScreenshotCaptured {
+                            capture_gen: 0,
+                            png_bytes,
+                        });
                     }
                     Err(msg) => {
-                        b.push(AsyncEvent::ScreenshotCancelled(msg));
+                        b.push(AsyncEvent::ScreenshotCancelled {
+                            capture_gen: 0,
+                            message: msg,
+                        });
                     }
                 });
             }

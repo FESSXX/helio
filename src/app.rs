@@ -86,6 +86,8 @@ enum ScreenshotViewMode {
 }
 
 /// Events pushed from Tokio background tasks, global hotkeys, or Menu Bar tray into the UI thread.
+/// Text translation events and Screenshot OCR events are strictly separated so concurrent tasks
+/// can NEVER overwrite each other's results, status, errors, or saved history.
 pub enum AsyncEvent {
     HotkeyGrabbedText(String),
     TrayShowEditorial,
@@ -93,20 +95,49 @@ pub enum AsyncEvent {
     TrayOpenHistory,
     TrayOpenVocab,
     TrayOpenSettings,
-    StreamChunk { req_id: u64, delta: String },
-    StreamFinished { req_id: u64, final_text: String },
-    StreamError { req_id: u64, message: String },
-    DictLoaded { req_id: u64, card: DictCard },
+    // --- Text / Selection Session Events ---
+    TextStreamChunk { req_id: u64, delta: String },
+    TextStreamFinished {
+        req_id: u64,
+        source_snapshot: String,
+        target_label: String,
+        final_text: String,
+    },
+    TextStreamError { req_id: u64, message: String },
+    DictLoaded {
+        req_id: u64,
+        target_label: String,
+        card: DictCard,
+    },
     DictError { req_id: u64, message: String },
     GlossLoaded { req_id: u64, analysis: GlossAnalysis },
     GlossError { req_id: u64, message: String },
-    ScreenshotCaptured { png_bytes: Vec<u8> },
+    // --- Screenshot OCR Session Events ---
+    ScreenshotCaptured { capture_gen: u64, png_bytes: Vec<u8> },
+    ScreenshotCancelled { capture_gen: u64, message: String },
+    ScreenshotOrigPreviewReady {
+        req_id: u64,
+        preview: (Bitmap, f32, f32),
+    },
+    ScreenshotOcrBlocksReady {
+        req_id: u64,
+        blocks: Vec<macos::OcrBlock>,
+    },
+    ScreenshotStreamChunk { req_id: u64, delta: String },
+    ScreenshotStreamFinished { req_id: u64, final_text: String },
+    ScreenshotTextOnly {
+        req_id: u64,
+        full_text: String,
+        notice: Option<String>,
+    },
     ScreenshotRendered {
         req_id: u64,
         rendered_png: Vec<u8>,
+        rendered_preview: Option<(Bitmap, f32, f32)>,
         full_text: String,
     },
-    ScreenshotCancelled(String),
+    ScreenshotError { req_id: u64, message: String },
+    // --- General ---
     ApiTestFinished(Result<u128, String>),
     ToastMessage(String),
 }
@@ -315,6 +346,47 @@ impl Widget for ThemeSwatch {
     }
 }
 
+/// Completely isolated Screenshot OCR & In-Place Overlay session state.
+/// Holds its own target language, OCR blocks cache, original/rendered PNGs, text result,
+/// status/error, generation counter, and async task handle — zero state sharing with TextSession.
+struct ScreenshotSession {
+    target_lang: LangCode,
+    orig_png: Option<Vec<u8>>,
+    orig_preview: Option<(Bitmap, f32, f32)>,
+    rendered_preview: Option<(Bitmap, f32, f32)>,
+    rendered_png: Option<Vec<u8>>,
+    ocr_blocks: Vec<macos::OcrBlock>,
+    view: ScreenshotViewMode,
+    result: String,
+    status: String,
+    error_msg: Option<String>,
+    streaming: bool,
+    req_id: u64,
+    capture_gen: u64,
+    active_task: Option<JoinHandle<()>>,
+}
+
+impl ScreenshotSession {
+    fn new() -> Self {
+        Self {
+            target_lang: LangCode::Zh,
+            orig_png: None,
+            orig_preview: None,
+            rendered_preview: None,
+            rendered_png: None,
+            ocr_blocks: Vec::new(),
+            view: ScreenshotViewMode::InPlace,
+            result: String::new(),
+            status: String::new(),
+            error_msg: None,
+            streaming: false,
+            req_id: 0,
+            capture_gen: 0,
+            active_task: None,
+        }
+    }
+}
+
 pub struct HelioApp {
     rt: Arc<Runtime>,
     bridge: Arc<SharedBridge>,
@@ -350,6 +422,7 @@ pub struct HelioApp {
     result: String,
     status: String,
     error_msg: Option<String>,
+    partial_interrupted: bool,
     streaming: bool,
     req_id: u64,
     active_task: Option<JoinHandle<()>>,
@@ -362,6 +435,7 @@ pub struct HelioApp {
     // In-Place Source Word-by-Word Hover/Sticky Gloss + Clause Breakdown State
     gloss_open: bool,
     gloss_loading: bool,
+    gloss_error: Option<String>,
     gloss_items: Vec<GlossItem>,
     gloss_clauses: Vec<ClauseItem>,
     gloss_source_snapshot: String,
@@ -369,11 +443,8 @@ pub struct HelioApp {
     gloss_open_idx: Option<usize>,
     source_editing: bool,
 
-    // Pinned Screenshot & In-Place Text Replacement state (never disappears!)
-    screenshot_orig_bitmap: Option<(Bitmap, f32, f32)>,
-    screenshot_rendered_bitmap: Option<(Bitmap, f32, f32)>,
-    screenshot_rendered_png: Option<Vec<u8>>,
-    screenshot_view: ScreenshotViewMode,
+    // Isolated Screenshot OCR & In-Place Text Replacement session
+    shot: ScreenshotSession,
 
     // History, Vocabulary book & live permissions
     history: HistoryStore,
@@ -428,6 +499,7 @@ impl HelioApp {
             result: String::new(),
             status: String::new(),
             error_msg: None,
+            partial_interrupted: false,
             streaming: false,
             req_id: 0,
             active_task: None,
@@ -436,16 +508,14 @@ impl HelioApp {
             dict_loading: false,
             gloss_open: auto_gloss,
             gloss_loading: false,
+            gloss_error: None,
             gloss_items: Vec::new(),
             gloss_clauses: Vec::new(),
             gloss_source_snapshot: String::new(),
             gloss_hover_idx: None,
             gloss_open_idx: None,
             source_editing: false,
-            screenshot_orig_bitmap: None,
-            screenshot_rendered_bitmap: None,
-            screenshot_rendered_png: None,
-            screenshot_view: ScreenshotViewMode::InPlace,
+            shot: ScreenshotSession::new(),
             history: HistoryStore::load(),
             history_query: String::new(),
             vocab: VocabStore::load(),
@@ -599,6 +669,7 @@ impl HelioApp {
         self.target_lang = smart_target_for(&text, self.target_lang, self.source_lang);
         self.result.clear();
         self.error_msg = None;
+        self.partial_interrupted = false;
         self.dict_card = None;
         self.dict_loading = false;
         self.gloss_items.clear();
@@ -608,6 +679,7 @@ impl HelioApp {
         self.gloss_open_idx = None;
         self.source_editing = false;
         self.gloss_loading = false;
+        self.gloss_error = None;
 
         // Single-word automatic Dictionary Card
         if self.auto_dict_card && is_single_word(&text) {
@@ -619,11 +691,16 @@ impl HelioApp {
             let api_base = self.api_base.clone();
             let api_key = self.api_key.clone();
             let target_lang = self.target_lang;
+            let target_label = target_lang.short_label().to_string();
             let bridge = self.bridge.clone();
 
             self.active_task = Some(self.rt.spawn(async move {
                 match fetch_dict_card(&api_base, &api_key, &text, target_lang).await {
-                    Ok(card) => bridge.push(AsyncEvent::DictLoaded { req_id, card }),
+                    Ok(card) => bridge.push(AsyncEvent::DictLoaded {
+                        req_id,
+                        target_label,
+                        card,
+                    }),
                     Err(message) => bridge.push(AsyncEvent::DictError { req_id, message }),
                 }
             }));
@@ -642,6 +719,8 @@ impl HelioApp {
             .unwrap_or(chosen_model);
         self.status = format!("{short_model} · 翻译中");
 
+        let source_snapshot = text.clone();
+        let target_label = self.target_lang.short_label().to_string();
         let req = TranslateRequest {
             api_base: self.api_base.clone(),
             api_key: self.api_key.clone(),
@@ -657,7 +736,7 @@ impl HelioApp {
         self.active_task = Some(self.rt.spawn(async move {
             let b_chunk = bridge.clone();
             let outcome = stream_translate(req, move |delta| {
-                b_chunk.push(AsyncEvent::StreamChunk {
+                b_chunk.push(AsyncEvent::TextStreamChunk {
                     req_id,
                     delta: delta.to_string(),
                 });
@@ -665,8 +744,13 @@ impl HelioApp {
             .await;
 
             match outcome {
-                Ok(final_text) => bridge.push(AsyncEvent::StreamFinished { req_id, final_text }),
-                Err(message) => bridge.push(AsyncEvent::StreamError { req_id, message }),
+                Ok(final_text) => bridge.push(AsyncEvent::TextStreamFinished {
+                    req_id,
+                    source_snapshot,
+                    target_label,
+                    final_text,
+                }),
+                Err(message) => bridge.push(AsyncEvent::TextStreamError { req_id, message }),
             }
         }));
 
@@ -687,6 +771,7 @@ impl HelioApp {
             handle.abort();
         }
         self.gloss_loading = true;
+        self.gloss_error = None;
         self.gloss_source_snapshot = text.clone();
 
         let req_id = self.req_id;
@@ -705,45 +790,133 @@ impl HelioApp {
 
     fn trigger_screenshot_capture(&mut self) {
         self.rail_page = RailPage::Screenshot;
-        self.status = String::from("框选区域中…");
+        self.shot.capture_gen += 1;
+        let capture_gen = self.shot.capture_gen;
+        self.shot.status = String::from("框选区域中…");
+        self.shot.error_msg = None;
         let bridge = self.bridge.clone();
         std::thread::spawn(move || match macos::capture_region_png() {
             Ok(png_bytes) => {
                 macos::show_and_activate_window_async();
-                bridge.push(AsyncEvent::ScreenshotCaptured { png_bytes });
+                bridge.push(AsyncEvent::ScreenshotCaptured {
+                    capture_gen,
+                    png_bytes,
+                });
             }
-            Err(msg) => bridge.push(AsyncEvent::ScreenshotCancelled(msg)),
+            Err(msg) => bridge.push(AsyncEvent::ScreenshotCancelled {
+                capture_gen,
+                message: msg,
+            }),
         });
     }
 
-    fn start_image_translation(&mut self, png_bytes: Vec<u8>) {
-        if let Some(handle) = self.active_task.take() {
-            handle.abort();
+    /// Re-translate the currently loaded screenshot into `self.shot.target_lang`.
+    /// When `shot.ocr_blocks` are already cached from Vision OCR, skips OCR completely and only
+    /// re-runs fast batch translation + in-place render!
+    fn retranslate_current_screenshot(&mut self) {
+        let Some(orig_png) = self.shot.orig_png.clone() else {
+            return;
+        };
+        if !self.shot.ocr_blocks.is_empty() && self.config.ocr_provider != OcrProvider::VisionLlm {
+            if let Some(handle) = self.shot.active_task.take() {
+                handle.abort();
+            }
+            self.shot.req_id += 1;
+            let req_id = self.shot.req_id;
+            self.shot.rendered_preview = None;
+            self.shot.rendered_png = None;
+            self.shot.result.clear();
+            self.shot.error_msg = None;
+            self.shot.streaming = true;
+            self.shot.status = String::from("复用已识别文字，正在重新翻译与渲染…");
+
+            let blocks = self.shot.ocr_blocks.clone();
+            let api_base = self.api_base.clone();
+            let api_key = self.api_key.clone();
+            let target_lang = self.shot.target_lang;
+            let bridge = self.bridge.clone();
+
+            self.shot.active_task = Some(self.rt.spawn(async move {
+                let texts: Vec<String> = blocks.iter().map(|b| b.text.clone()).collect();
+                match translate_ocr_blocks(&api_base, &api_key, &texts, target_lang).await {
+                    Ok(translated_list) => {
+                        let render_blocks: Vec<macos::RenderBlock> = blocks
+                            .iter()
+                            .zip(translated_list.iter())
+                            .map(|(b, t)| macos::RenderBlock {
+                                translated: t.clone(),
+                                x: b.x,
+                                y: b.y,
+                                w: b.w,
+                                h: b.h,
+                            })
+                            .collect();
+                        let full_text = translated_list.join("\n");
+                        let rendered = tokio::task::spawn_blocking(move || {
+                            let png = macos::render_in_place_overlay(&orig_png, &render_blocks)?;
+                            let preview = make_retina_preview_bitmap(&png, 660.0, 380.0);
+                            Ok::<(Vec<u8>, Option<(Bitmap, f32, f32)>), String>((png, preview))
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("渲染线程异常: {e}")));
+
+                        match rendered {
+                            Ok((rendered_png, rendered_preview)) => {
+                                bridge.push(AsyncEvent::ScreenshotRendered {
+                                    req_id,
+                                    rendered_png,
+                                    rendered_preview,
+                                    full_text,
+                                });
+                            }
+                            Err(err) => {
+                                bridge.push(AsyncEvent::ScreenshotTextOnly {
+                                    req_id,
+                                    full_text,
+                                    notice: Some(format!("原位渲染跳过（{err}），已保留译文")),
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        bridge.push(AsyncEvent::ScreenshotError {
+                            req_id,
+                            message: format!("重新翻译截图失败：{err}"),
+                        });
+                    }
+                }
+            }));
+        } else {
+            self.start_image_translation(orig_png);
         }
-        if let Some(handle) = self.active_gloss_task.take() {
+    }
+
+    /// Start a completely isolated Screenshot OCR + Translation task.
+    /// NEVER cancels or mutates `TextSession` (`self.result`, `self.active_task`, `self.gloss_*`, etc.).
+    fn start_image_translation(&mut self, png_bytes: Vec<u8>) {
+        if let Some(handle) = self.shot.active_task.take() {
             handle.abort();
         }
         self.rail_page = RailPage::Screenshot;
-        self.req_id += 1;
-        let req_id = self.req_id;
+        self.shot.req_id += 1;
+        let req_id = self.shot.req_id;
 
-        self.screenshot_orig_bitmap = make_retina_preview_bitmap(&png_bytes, 660.0, 380.0);
-        self.screenshot_rendered_bitmap = None;
-        self.screenshot_rendered_png = None;
+        self.shot.orig_png = Some(png_bytes.clone());
+        self.shot.orig_preview = None;
+        self.shot.rendered_preview = None;
+        self.shot.rendered_png = None;
+        self.shot.ocr_blocks.clear();
         let ocr_provider = self.config.ocr_provider;
-        self.screenshot_view = if ocr_provider == OcrProvider::VisionLlm {
+        self.shot.view = if ocr_provider == OcrProvider::VisionLlm {
             ScreenshotViewMode::TextCompare
         } else {
             ScreenshotViewMode::InPlace
         };
 
-        self.dict_card = None;
-        self.dict_loading = false;
-        self.gloss_open = false;
-        self.result.clear();
-        self.error_msg = None;
-        self.streaming = true;
-        self.status = match ocr_provider {
+        self.shot.result.clear();
+        self.shot.error_msg = None;
+        self.shot.streaming = true;
+        self.shot.status = match ocr_provider {
             OcrProvider::Auto => String::from("原生 OCR 定位文字 + 翻译中…"),
             OcrProvider::SystemNative => String::from("系统原生离线 OCR 识别中…"),
             OcrProvider::VisionLlm => String::from("多模态视觉大模型识别翻译中…"),
@@ -762,10 +935,19 @@ impl HelioApp {
             api_key.clone()
         };
         let ocr_model = self.config.ocr_model.trim().to_string();
-        let target_lang = self.target_lang;
+        let target_lang = self.shot.target_lang;
         let bridge = self.bridge.clone();
 
-        self.active_task = Some(self.rt.spawn(async move {
+        // Offload original image Retina preview resampling off the UI thread (0ms UI block!).
+        let prev_png = png_bytes.clone();
+        let prev_bridge = bridge.clone();
+        self.rt.spawn_blocking(move || {
+            if let Some(preview) = make_retina_preview_bitmap(&prev_png, 660.0, 380.0) {
+                prev_bridge.push(AsyncEvent::ScreenshotOrigPreviewReady { req_id, preview });
+            }
+        });
+
+        self.shot.active_task = Some(self.rt.spawn(async move {
             // Pipeline 1 (OS-native OCR): macOS Apple Vision (+ CoreText in-place overlay) /
             // Windows WinRT Windows.Media.Ocr / Linux Tesseract
             if ocr_provider != OcrProvider::VisionLlm {
@@ -778,36 +960,71 @@ impl HelioApp {
 
                 match ocr_res {
                     Ok(ocr::NativeOcrOutcome::PositionedBlocks(blocks)) if !blocks.is_empty() => {
+                        bridge.push(AsyncEvent::ScreenshotOcrBlocksReady {
+                            req_id,
+                            blocks: blocks.clone(),
+                        });
                         let texts: Vec<String> = blocks.iter().map(|b| b.text.clone()).collect();
-                        if let Ok(translated_list) =
-                            translate_ocr_blocks(&api_base, &api_key, &texts, target_lang).await
-                        {
-                            let render_blocks: Vec<macos::RenderBlock> = blocks
-                                .iter()
-                                .zip(translated_list.iter())
-                                .map(|(b, t)| macos::RenderBlock {
-                                    translated: t.clone(),
-                                    x: b.x,
-                                    y: b.y,
-                                    w: b.w,
-                                    h: b.h,
+                        match translate_ocr_blocks(&api_base, &api_key, &texts, target_lang).await {
+                            Ok(translated_list) => {
+                                let render_blocks: Vec<macos::RenderBlock> = blocks
+                                    .iter()
+                                    .zip(translated_list.iter())
+                                    .map(|(b, t)| macos::RenderBlock {
+                                        translated: t.clone(),
+                                        x: b.x,
+                                        y: b.y,
+                                        w: b.w,
+                                        h: b.h,
+                                    })
+                                    .collect();
+                                let full_text = translated_list.join("\n");
+                                let orig_for_render = png_bytes.clone();
+                                let rendered = tokio::task::spawn_blocking(move || {
+                                    let png = macos::render_in_place_overlay(
+                                        &orig_for_render,
+                                        &render_blocks,
+                                    )?;
+                                    let preview = make_retina_preview_bitmap(&png, 660.0, 380.0);
+                                    Ok::<(Vec<u8>, Option<(Bitmap, f32, f32)>), String>((
+                                        png, preview,
+                                    ))
                                 })
-                                .collect();
-                            let full_text = translated_list.join("\n");
-                            let orig_for_render = png_bytes.clone();
-                            let rendered = tokio::task::spawn_blocking(move || {
-                                macos::render_in_place_overlay(&orig_for_render, &render_blocks)
-                            })
-                            .await
-                            .unwrap_or_else(|e| Err(format!("渲染线程异常: {e}")));
+                                .await
+                                .unwrap_or_else(|e| Err(format!("渲染线程异常: {e}")));
 
-                            if let Ok(rendered_png) = rendered {
-                                bridge.push(AsyncEvent::ScreenshotRendered {
-                                    req_id,
-                                    rendered_png,
-                                    full_text,
-                                });
+                                match rendered {
+                                    Ok((rendered_png, rendered_preview)) => {
+                                        bridge.push(AsyncEvent::ScreenshotRendered {
+                                            req_id,
+                                            rendered_png,
+                                            rendered_preview,
+                                            full_text,
+                                        });
+                                    }
+                                    Err(render_err) => {
+                                        // Preserve already-translated text instead of discarding it or re-uploading image!
+                                        bridge.push(AsyncEvent::ScreenshotTextOnly {
+                                            req_id,
+                                            full_text,
+                                            notice: Some(format!(
+                                                "原位渲染失败（{render_err}），已保留完整文字译文"
+                                            )),
+                                        });
+                                    }
+                                }
                                 return;
+                            }
+                            Err(batch_err) => {
+                                // Strictly honor SystemNative: NEVER fall through and upload image to Vision LLM!
+                                if ocr_provider == OcrProvider::SystemNative {
+                                    bridge.push(AsyncEvent::ScreenshotError {
+                                        req_id,
+                                        message: format!("批量文字翻译失败：{batch_err}"),
+                                    });
+                                    return;
+                                }
+                                // In Auto mode, fall through cleanly to Vision LLM only if batch translation failed.
                             }
                         }
                     }
@@ -824,7 +1041,7 @@ impl HelioApp {
                         };
                         let b_chunk = bridge.clone();
                         let outcome = stream_translate(req, move |delta| {
-                            b_chunk.push(AsyncEvent::StreamChunk {
+                            b_chunk.push(AsyncEvent::ScreenshotStreamChunk {
                                 req_id,
                                 delta: delta.to_string(),
                             });
@@ -832,23 +1049,26 @@ impl HelioApp {
                         .await;
                         match outcome {
                             Ok(final_text) => {
-                                bridge.push(AsyncEvent::StreamFinished { req_id, final_text })
+                                bridge.push(AsyncEvent::ScreenshotStreamFinished {
+                                    req_id,
+                                    final_text,
+                                })
                             }
                             Err(message) => {
-                                bridge.push(AsyncEvent::StreamError { req_id, message })
+                                bridge.push(AsyncEvent::ScreenshotError { req_id, message })
                             }
                         }
                         return;
                     }
                     Err(err) if ocr_provider == OcrProvider::SystemNative => {
-                        bridge.push(AsyncEvent::StreamError {
+                        bridge.push(AsyncEvent::ScreenshotError {
                             req_id,
                             message: format!("原生离线 OCR 失败：{err}"),
                         });
                         return;
                     }
                     _ if ocr_provider == OcrProvider::SystemNative => {
-                        bridge.push(AsyncEvent::StreamError {
+                        bridge.push(AsyncEvent::ScreenshotError {
                             req_id,
                             message: String::from(
                                 "系统原生 OCR 未识别到文字（可在设置中切换为「自动」或「多模态视觉大模型」）",
@@ -869,7 +1089,7 @@ impl HelioApp {
                 &png_bytes,
                 target_lang,
                 move |delta| {
-                    b_chunk.push(AsyncEvent::StreamChunk {
+                    b_chunk.push(AsyncEvent::ScreenshotStreamChunk {
                         req_id,
                         delta: delta.to_string(),
                     });
@@ -878,8 +1098,10 @@ impl HelioApp {
             .await;
 
             match outcome {
-                Ok(final_text) => bridge.push(AsyncEvent::StreamFinished { req_id, final_text }),
-                Err(message) => bridge.push(AsyncEvent::StreamError { req_id, message }),
+                Ok(final_text) => {
+                    bridge.push(AsyncEvent::ScreenshotStreamFinished { req_id, final_text })
+                }
+                Err(message) => bridge.push(AsyncEvent::ScreenshotError { req_id, message }),
             }
         }));
     }
@@ -920,43 +1142,55 @@ impl HelioApp {
                     self.enter_editorial();
                     self.rail_page = RailPage::Settings;
                 }
-                AsyncEvent::StreamChunk { req_id, delta } if req_id == self.req_id => {
+                // --- Text / Selection Session ---
+                AsyncEvent::TextStreamChunk { req_id, delta } if req_id == self.req_id => {
                     self.result.push_str(&delta);
                 }
-                AsyncEvent::StreamFinished { req_id, final_text } if req_id == self.req_id => {
+                AsyncEvent::TextStreamFinished {
+                    req_id,
+                    source_snapshot,
+                    target_label,
+                    final_text,
+                } if req_id == self.req_id => {
                     self.result = final_text;
                     self.streaming = false;
+                    self.partial_interrupted = false;
                     self.status.clear();
-                    if self.rail_page != RailPage::Screenshot {
-                        self.history.record(
-                            &self.source,
-                            &self.result,
-                            self.target_lang.short_label(),
-                        );
-                    }
-                    if self.config.auto_copy_result && !self.result.trim().is_empty() {
+                    // Record history strictly from request-start snapshot (immune to page switches!)
+                    self.history
+                        .record(&source_snapshot, &self.result, &target_label);
+                    let viewing_text = self.display_mode == DisplayMode::Compact
+                        || self.rail_page == RailPage::Translate;
+                    if self.config.auto_copy_result && viewing_text && !self.result.trim().is_empty()
+                    {
                         self.pending_auto_copy = Some(self.result.clone());
                     }
                 }
-                AsyncEvent::StreamError { req_id, message } if req_id == self.req_id => {
+                AsyncEvent::TextStreamError { req_id, message } if req_id == self.req_id => {
                     self.streaming = false;
+                    self.partial_interrupted = !self.result.trim().is_empty();
                     self.error_msg = Some(message);
-                    self.status = String::from("请求出错");
+                    self.status = if self.partial_interrupted {
+                        String::from("传输中断（译文未完整）")
+                    } else {
+                        String::from("请求出错")
+                    };
                 }
-                AsyncEvent::DictLoaded { req_id, card } if req_id == self.req_id => {
+                AsyncEvent::DictLoaded {
+                    req_id,
+                    target_label,
+                    card,
+                } if req_id == self.req_id => {
                     self.result = card
                         .meanings
                         .iter()
                         .map(|m| format!("{} {}", m.pos, m.def))
                         .collect::<Vec<_>>()
                         .join("；");
-                    self.history.record(
-                        &card.word,
-                        &self.result,
-                        self.target_lang.short_label(),
-                    );
+                    self.history.record(&card.word, &self.result, &target_label);
                     self.dict_card = Some(card);
                     self.dict_loading = false;
+                    self.partial_interrupted = false;
                     self.status.clear();
                 }
                 AsyncEvent::DictError { req_id, message } if req_id == self.req_id => {
@@ -968,6 +1202,7 @@ impl HelioApp {
                 }
                 AsyncEvent::GlossLoaded { req_id, analysis } if req_id == self.req_id => {
                     self.gloss_loading = false;
+                    self.gloss_error = None;
                     self.gloss_items = analysis.words;
                     self.gloss_clauses = analysis.clauses;
                     self.gloss_hover_idx = None;
@@ -975,30 +1210,82 @@ impl HelioApp {
                 }
                 AsyncEvent::GlossError { req_id, message } if req_id == self.req_id => {
                     self.gloss_loading = false;
-                    self.pending_toast = Some(message);
+                    self.gloss_error = Some(message.clone());
+                    self.pending_toast = Some(format!("逐词解析失败：{message}"));
                 }
-                AsyncEvent::ScreenshotCaptured { png_bytes } => {
+                // --- Isolated Screenshot OCR Session ---
+                AsyncEvent::ScreenshotCaptured {
+                    capture_gen,
+                    png_bytes,
+                } if capture_gen == 0 || capture_gen == self.shot.capture_gen => {
                     if self.display_mode == DisplayMode::Compact {
                         self.enter_editorial();
                     }
                     self.start_image_translation(png_bytes);
                 }
+                AsyncEvent::ScreenshotCancelled {
+                    capture_gen,
+                    message,
+                } if capture_gen == 0 || capture_gen == self.shot.capture_gen => {
+                    self.shot.status = message;
+                }
+                AsyncEvent::ScreenshotOrigPreviewReady { req_id, preview }
+                    if req_id == self.shot.req_id =>
+                {
+                    self.shot.orig_preview = Some(preview);
+                }
+                AsyncEvent::ScreenshotOcrBlocksReady { req_id, blocks }
+                    if req_id == self.shot.req_id =>
+                {
+                    self.shot.ocr_blocks = blocks;
+                }
+                AsyncEvent::ScreenshotStreamChunk { req_id, delta }
+                    if req_id == self.shot.req_id =>
+                {
+                    self.shot.result.push_str(&delta);
+                }
+                AsyncEvent::ScreenshotStreamFinished { req_id, final_text }
+                    if req_id == self.shot.req_id =>
+                {
+                    self.shot.result = final_text;
+                    self.shot.streaming = false;
+                    self.shot.status.clear();
+                    if self.shot.rendered_preview.is_none() {
+                        self.shot.view = ScreenshotViewMode::TextCompare;
+                    }
+                }
+                AsyncEvent::ScreenshotTextOnly {
+                    req_id,
+                    full_text,
+                    notice,
+                } if req_id == self.shot.req_id => {
+                    self.shot.result = full_text;
+                    self.shot.streaming = false;
+                    self.shot.view = ScreenshotViewMode::TextCompare;
+                    self.shot.status = notice.unwrap_or_default();
+                }
                 AsyncEvent::ScreenshotRendered {
                     req_id,
                     rendered_png,
+                    rendered_preview,
                     full_text,
-                } if req_id == self.req_id => {
-                    self.screenshot_rendered_bitmap =
-                        make_retina_preview_bitmap(&rendered_png, 660.0, 380.0);
-                    self.screenshot_rendered_png = Some(rendered_png);
-                    self.screenshot_view = ScreenshotViewMode::InPlace;
-                    self.result = full_text;
-                    self.streaming = false;
-                    self.status.clear();
+                } if req_id == self.shot.req_id => {
+                    self.shot.rendered_preview = rendered_preview;
+                    self.shot.rendered_png = Some(rendered_png);
+                    self.shot.view = ScreenshotViewMode::InPlace;
+                    self.shot.result = full_text;
+                    self.shot.streaming = false;
+                    self.shot.error_msg = None;
+                    self.shot.status.clear();
                 }
-                AsyncEvent::ScreenshotCancelled(msg) => {
-                    self.status = msg;
+                AsyncEvent::ScreenshotError { req_id, message }
+                    if req_id == self.shot.req_id =>
+                {
+                    self.shot.streaming = false;
+                    self.shot.error_msg = Some(message);
+                    self.shot.status = String::from("截图识别失败");
                 }
+                // --- General ---
                 AsyncEvent::ApiTestFinished(res) => {
                     self.api_testing = false;
                     self.pending_toast = Some(match res {
@@ -1152,6 +1439,34 @@ impl HelioApp {
         });
     }
 
+    /// Dedicated target-language selector for the Screenshot OCR session:
+    /// updates `self.shot.target_lang` and re-translates cached OCR blocks in-place
+    /// without touching text translation state or jumping away from the Screenshot page.
+    fn render_shot_lang_target_btn(&mut self, ui: &mut Ui<'_>) {
+        let trigger = ui
+            .button(self.shot.target_lang.short_label())
+            .icon_end(IconName::ChevronDown)
+            .ghost()
+            .small()
+            .response();
+        ui.dropdown_menu(&trigger).children(|ui| {
+            for (code, name) in LangCode::TARGET_OPTIONS {
+                let item_label = if self.shot.target_lang == code {
+                    format!("✓ {name}")
+                } else {
+                    format!("   {name}")
+                };
+                if ui.menu_item(item_label).clicked() {
+                    let changed = self.shot.target_lang != code;
+                    self.shot.target_lang = code;
+                    if changed && self.shot.orig_png.is_some() {
+                        self.retranslate_current_screenshot();
+                    }
+                }
+            }
+        });
+    }
+
     // =========================================================================
     // PLAN 3: SLIM SKY-BLUE ICON RAIL (56px compact rail below traffic lights)
     // =========================================================================
@@ -1237,9 +1552,41 @@ impl HelioApp {
     // PLAN 4: EDITORIAL TRANSLATION CONTENT + 2-COLUMN PASTEL GLOSS CARDS
     // =========================================================================
     fn render_hero_translation(&mut self, ui: &mut Ui<'_>) {
-        if let Some(err) = &self.error_msg {
+        if self.partial_interrupted {
             let danger = ui.theme().danger;
-            ui.text(err).text_sm().text_color(danger);
+            let err_detail = self.error_msg.clone();
+            ui.row()
+                .w_fill()
+                .px(10)
+                .py(7)
+                .gap(8)
+                .bg_muted()
+                .rounded(8)
+                .items_center()
+                .children(|ui| {
+                    ui.text("译文传输中断（以下为未完整内容）")
+                        .text_sm()
+                        .font_semibold()
+                        .text_color(danger);
+                    if let Some(err) = err_detail {
+                        ui.text(err).text_sm().muted().truncate();
+                    }
+                    ui.spacer();
+                    if ui.button("重试翻译").small().clicked() {
+                        self.start_translation();
+                    }
+                });
+        } else if let Some(err) = self.error_msg.clone() {
+            let danger = ui.theme().danger;
+            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                ui.text(err).text_sm().text_color(danger);
+                ui.spacer();
+                if !self.source.trim().is_empty() && !self.streaming {
+                    if ui.button("重试").ghost().small().clicked() {
+                        self.start_translation();
+                    }
+                }
+            });
         }
 
         if self.dict_loading {
@@ -1687,6 +2034,18 @@ impl HelioApp {
                         .tooltip("清空源文与译文")
                         .clicked()
                     {
+                        self.req_id += 1;
+                        if let Some(t) = self.active_task.take() {
+                            t.abort();
+                        }
+                        if let Some(t) = self.active_gloss_task.take() {
+                            t.abort();
+                        }
+                        self.streaming = false;
+                        self.dict_loading = false;
+                        self.gloss_loading = false;
+                        self.gloss_error = None;
+                        self.partial_interrupted = false;
                         self.source.clear();
                         self.result.clear();
                         self.dict_card = None;
@@ -1713,6 +2072,12 @@ impl HelioApp {
 
                     if self.gloss_loading {
                         ui.text("正在解析逐词高亮…").text_sm().muted();
+                    } else if self.gloss_open && self.gloss_error.is_some() {
+                        let danger = ui.theme().danger;
+                        ui.text("逐词解析失败").text_sm().text_color(danger);
+                        if ui.button("重试逐词").ghost().small().clicked() {
+                            self.start_gloss();
+                        }
                     }
 
                     ui.spacer();
@@ -1857,24 +2222,35 @@ impl HelioApp {
     }
 
     fn render_screenshot_page(&mut self, ui: &mut Ui<'_>) {
-        let has_rendered = self.screenshot_rendered_bitmap.is_some();
-        let has_orig = self.screenshot_orig_bitmap.is_some();
+        let has_rendered = self.shot.rendered_preview.is_some();
+        let has_orig = self.shot.orig_preview.is_some();
+        let has_image = self.shot.orig_png.is_some() || has_orig;
+        let (win_w, _) = ui.window_size();
+        let narrow = win_w < 640.0;
+        let very_narrow = win_w < 540.0;
+        let hpad: f32 = if narrow { 12.0 } else { 24.0 };
 
-        // Unified 48px Sheet Top Bar (compact single-line layout — zero wrapping or tab clipping!)
+        if !has_rendered && self.shot.view == ScreenshotViewMode::InPlace && has_orig {
+            self.shot.view = ScreenshotViewMode::Original;
+        }
+
+        // Unified Sheet Top Bar — adapts cleanly down to 480×340 without clipping buttons or tabs
         ui.row()
             .w_fill()
-            .h(48)
-            .px(24)
+            .h(if very_narrow { 44 } else { 48 })
+            .px(hpad)
             .items_center()
-            .gap(8)
+            .gap(if narrow { 6 } else { 8 })
             .children(|ui| {
-                ui.text("译为").text_sm().muted();
-                self.render_lang_target_btn(ui);
+                if !very_narrow {
+                    ui.text("译为").text_sm().muted();
+                }
+                self.render_shot_lang_target_btn(ui);
 
-                if has_orig {
+                if has_image && !very_narrow {
                     if has_rendered {
                         ui.tabs(
-                            &mut self.screenshot_view,
+                            &mut self.shot.view,
                             &[
                                 (ScreenshotViewMode::InPlace, "原位换字"),
                                 (ScreenshotViewMode::Original, "看原图"),
@@ -1882,11 +2258,8 @@ impl HelioApp {
                             ],
                         );
                     } else {
-                        if self.screenshot_view == ScreenshotViewMode::InPlace {
-                            self.screenshot_view = ScreenshotViewMode::Original;
-                        }
                         ui.tabs(
-                            &mut self.screenshot_view,
+                            &mut self.shot.view,
                             &[
                                 (ScreenshotViewMode::Original, "看原图"),
                                 (ScreenshotViewMode::TextCompare, "图译对照"),
@@ -1898,7 +2271,7 @@ impl HelioApp {
                 ui.spacer();
 
                 if ui
-                    .button("粘贴图片")
+                    .button(if narrow { "粘贴" } else { "粘贴图片" })
                     .icon(IconName::Clipboard)
                     .small()
                     .tooltip("直接读取剪贴板中的截图进行原位文字替换")
@@ -1911,30 +2284,61 @@ impl HelioApp {
                 }
 
                 if ui
-                    .button("框选截图")
+                    .button(if narrow { "截图" } else { "框选截图" })
                     .icon(IconName::Crop)
                     .primary()
                     .small()
-                    .loading(self.streaming)
+                    .loading(self.shot.streaming)
+                    .tooltip("区域框选截图并原位替换译文 (⌥S)")
                     .clicked()
                 {
                     self.trigger_screenshot_capture();
                 }
             });
 
+        if has_image && very_narrow {
+            ui.row()
+                .w_fill()
+                .h(36)
+                .px(hpad)
+                .pb(4)
+                .items_center()
+                .children(|ui| {
+                    if has_rendered {
+                        ui.tabs(
+                            &mut self.shot.view,
+                            &[
+                                (ScreenshotViewMode::InPlace, "原位换字"),
+                                (ScreenshotViewMode::Original, "看原图"),
+                                (ScreenshotViewMode::TextCompare, "图译对照"),
+                            ],
+                        );
+                    } else {
+                        ui.tabs(
+                            &mut self.shot.view,
+                            &[
+                                (ScreenshotViewMode::Original, "看原图"),
+                                (ScreenshotViewMode::TextCompare, "图译对照"),
+                            ],
+                        );
+                    }
+                });
+        }
+
         ui.separator();
+
+        let avail_img_w = (win_w - if narrow { 108.0 } else { 140.0 }).clamp(220.0, 660.0);
 
         ui.scroll()
             .fill()
-            .px(24)
-            .py(18)
-            .gap(14)
+            .px(hpad)
+            .py(if narrow { 12 } else { 18 })
+            .gap(12)
             .children(|ui| {
-
-                if !has_orig {
+                if !has_image {
                     ui.column()
                         .w_fill()
-                        .p(28)
+                        .p(if narrow { 18 } else { 28 })
                         .gap(10)
                         .bg_muted()
                         .rounded(10)
@@ -1946,50 +2350,94 @@ impl HelioApp {
                             ui.text("按 ⌥S 或点击右上角「框选截图」，保留截图并直接把图里的文字原位替换成译文")
                                 .text_sm()
                                 .muted();
-                            ui.text("流程：Apple Vision 本地秒级识别文字坐标 → Index-Translate 批量译文 → CoreText 自动采样底色原位覆写")
-                                .text_sm()
-                                .muted();
+                            ui.text(format!(
+                                "当前原生引擎：{} → Index-Translate 批量译文 → 自动采样底色原位覆写",
+                                ocr::system_ocr_label()
+                            ))
+                            .text_sm()
+                            .muted();
                         });
                 } else {
+                    if let Some(err) = self.shot.error_msg.clone() {
+                        let danger = ui.theme().danger;
+                        ui.row()
+                            .w_fill()
+                            .px(12)
+                            .py(8)
+                            .gap(8)
+                            .bg_muted()
+                            .rounded(8)
+                            .items_center()
+                            .children(|ui| {
+                                ui.text(err).text_sm().text_color(danger);
+                                ui.spacer();
+                                if self.shot.orig_png.is_some() && !self.shot.streaming {
+                                    if ui.button("重新识别").small().clicked() {
+                                        self.retranslate_current_screenshot();
+                                    }
+                                }
+                            });
+                    }
+
                     // Pick which bitmap to display based on the user's selected mode
-                    let active_bmp = match self.screenshot_view {
+                    let active_bmp = match self.shot.view {
                         ScreenshotViewMode::InPlace => self
-                            .screenshot_rendered_bitmap
+                            .shot
+                            .rendered_preview
                             .as_ref()
-                            .or(self.screenshot_orig_bitmap.as_ref()),
+                            .or(self.shot.orig_preview.as_ref()),
                         ScreenshotViewMode::Original | ScreenshotViewMode::TextCompare => {
-                            self.screenshot_orig_bitmap.as_ref()
+                            self.shot.orig_preview.as_ref()
                         }
                     };
 
                     if let Some((bmp, disp_w, disp_h)) = active_bmp {
+                        let scale = if *disp_w > avail_img_w && *disp_w > 1.0 {
+                            avail_img_w / *disp_w
+                        } else {
+                            1.0
+                        };
                         ui.column()
                             .w_fill()
-                            .p(12)
+                            .p(if narrow { 8 } else { 12 })
                             .bg_muted()
                             .rounded(10)
                             .items_center()
                             .children(|ui| {
-                                ui.image(bmp).size(*disp_w, *disp_h);
+                                ui.image(bmp).size(*disp_w * scale, *disp_h * scale);
+                            });
+                    } else {
+                        ui.column()
+                            .w_fill()
+                            .p(20)
+                            .bg_muted()
+                            .rounded(10)
+                            .items_center()
+                            .children(|ui| {
+                                ui.text("正在生成高清预览图…").text_sm().muted();
                             });
                     }
 
-                    // Show selectable text panel in TextCompare mode, or when fallback multimodal translation ran
-                    let show_text = self.screenshot_view == ScreenshotViewMode::TextCompare
-                        || (!has_rendered && (!self.result.is_empty() || self.streaming));
+                    // Show selectable text panel in TextCompare mode, or when fallback multimodal / text-only ran
+                    let show_text = self.shot.view == ScreenshotViewMode::TextCompare
+                        || (!has_rendered && (!self.shot.result.is_empty() || self.shot.streaming));
                     if show_text {
                         ui.column()
                             .w_fill()
-                            .p(16)
+                            .p(if narrow { 12 } else { 16 })
                             .gap(8)
                             .bg_muted()
                             .rounded(10)
                             .children(|ui| {
-                                if self.result.is_empty() {
-                                    ui.text("正在识别并翻译截图中的文字…").muted();
+                                if self.shot.result.is_empty() {
+                                    if self.shot.streaming {
+                                        ui.text("正在识别并翻译截图中的文字…").muted();
+                                    } else {
+                                        ui.text("暂无可显示的文字译文").text_sm().muted();
+                                    }
                                 } else {
                                     let sz = (self.font_size as f32) + 2.0;
-                                    ui.text(&self.result).text_size(sz);
+                                    ui.text(&self.shot.result).text_size(sz);
                                 }
                             });
                     }
@@ -2000,37 +2448,46 @@ impl HelioApp {
         ui.row()
             .w_fill()
             .h(48)
-            .px(24)
-            .gap(8)
+            .px(hpad)
+            .gap(if narrow { 6 } else { 8 })
             .items_center()
             .children(|ui| {
-                let foot_hint = if !self.status.is_empty() {
-                    self.status.as_str()
+                let foot_hint = if !self.shot.status.is_empty() {
+                    self.shot.status.as_str()
+                } else if narrow {
+                    "⌥S 框选 · 截图保留"
                 } else {
                     "快捷键 ⌥S 随时框选 · 截图保留不消失"
                 };
                 ui.text(foot_hint).text_sm().muted().truncate();
                 ui.spacer();
-                if let Some(png) = self.screenshot_rendered_png.clone() {
-                    if ui.button("保存译图到桌面").small().clicked() {
-                        match macos::save_png_to_desktop(&png) {
-                            Ok(name) => {
-                                self.pending_toast = Some(format!("已保存到桌面：{name}"));
-                            }
-                            Err(err) => {
-                                self.pending_toast = Some(err);
+                if self.shot.rendered_png.is_some() {
+                    if ui
+                        .button(if narrow { "保存译图" } else { "保存译图到桌面" })
+                        .small()
+                        .clicked()
+                    {
+                        if let Some(png) = self.shot.rendered_png.as_deref() {
+                            match macos::save_png_to_desktop(png) {
+                                Ok(name) => {
+                                    self.pending_toast = Some(format!("已保存到桌面：{name}"));
+                                }
+                                Err(err) => {
+                                    self.pending_toast = Some(err);
+                                }
                             }
                         }
                     }
                 }
                 if ui
-                    .button("复制译文")
+                    .button(if narrow { "复制" } else { "复制译文" })
                     .icon(IconName::Copy)
                     .small()
+                    .tooltip("复制截图译文 (⌘⇧C)")
                     .clicked()
                 {
-                    if !self.result.trim().is_empty() {
-                        ui.copy_text(&self.result);
+                    if !self.shot.result.trim().is_empty() {
+                        ui.copy_text(&self.shot.result);
                         self.pending_toast = Some(String::from("已复制截图译文"));
                     }
                 }
@@ -2216,11 +2673,25 @@ impl HelioApp {
             });
         }
         if let Some((src, tgt)) = load_item {
+            self.req_id += 1;
+            if let Some(t) = self.active_task.take() {
+                t.abort();
+            }
+            if let Some(t) = self.active_gloss_task.take() {
+                t.abort();
+            }
+            self.streaming = false;
+            self.dict_loading = false;
+            self.gloss_loading = false;
+            self.gloss_error = None;
+            self.partial_interrupted = false;
             self.source = src;
             self.result = tgt;
             self.dict_card = None;
             self.gloss_items.clear();
+            self.gloss_clauses.clear();
             self.error_msg = None;
+            self.status.clear();
             self.rail_page = RailPage::Translate;
         }
     }
@@ -3263,7 +3734,10 @@ impl HelioApp {
 
                     if self.dict_card.is_none() {
                         let btn = if self.gloss_open {
-                            ui.button("逐词").primary().small()
+                            ui.button("逐词")
+                                .primary()
+                                .small()
+                                .loading(self.gloss_loading)
                         } else {
                             ui.button("逐词").ghost().small()
                         };
@@ -3342,6 +3816,20 @@ impl HelioApp {
                     }
 
                     ui.column().w_fill().px(2).gap(10).children(|ui| {
+                        if self.gloss_open && self.dict_card.is_none() {
+                            if self.gloss_loading {
+                                ui.text("正在解析逐词高亮…").text_sm().muted();
+                            } else if self.gloss_error.is_some() {
+                                let danger = ui.theme().danger;
+                                ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                    ui.text("逐词解析失败").text_sm().text_color(danger);
+                                    ui.spacer();
+                                    if ui.button("重试逐词").ghost().small().clicked() {
+                                        self.start_gloss();
+                                    }
+                                });
+                            }
+                        }
                         self.render_hero_translation(ui);
                     });
                 });
@@ -3456,14 +3944,27 @@ impl HelioApp {
     }
 
     fn handle_shortcuts(&mut self, ui: &mut Ui<'_>) {
-        // ⌘Return: translate immediately
+        // ⌘Return: translate immediately (page-aware so Screenshot page never triggers text translation)
         if ui.shortcut_pressed(Shortcut::command(Key::Enter)) {
-            self.start_translation();
+            if self.display_mode == DisplayMode::Compact || self.rail_page == RailPage::Translate {
+                self.start_translation();
+            } else if self.rail_page == RailPage::Screenshot && self.shot.orig_png.is_some() {
+                self.retranslate_current_screenshot();
+            }
         }
-        // ⌘⇧C: quick copy translation
-        if ui.shortcut_pressed(Shortcut::command('c').shift()) && !self.result.trim().is_empty() {
-            ui.copy_text(&self.result);
-            self.pending_toast = Some(String::from("已复制译文 (⌘⇧C)"));
+        // ⌘⇧C: quick copy translation (page-aware between Text and Screenshot)
+        if ui.shortcut_pressed(Shortcut::command('c').shift()) {
+            let on_shot = self.display_mode == DisplayMode::Editorial
+                && self.rail_page == RailPage::Screenshot;
+            if on_shot {
+                if !self.shot.result.trim().is_empty() {
+                    ui.copy_text(&self.shot.result);
+                    self.pending_toast = Some(String::from("已复制截图译文 (⌘⇧C)"));
+                }
+            } else if !self.result.trim().is_empty() {
+                ui.copy_text(&self.result);
+                self.pending_toast = Some(String::from("已复制译文 (⌘⇧C)"));
+            }
         }
         // ⌘1..⌘4 & ⌘,: switch rail pages cleanly
         if ui.shortcut_pressed(Shortcut::command('1')) {
@@ -3558,6 +4059,38 @@ impl App for HelioApp {
             false
         } else {
             true
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screenshot_session_defaults_are_clean_and_isolated() {
+        let shot = ScreenshotSession::new();
+        assert_eq!(shot.req_id, 0);
+        assert_eq!(shot.capture_gen, 0);
+        assert_eq!(shot.target_lang, LangCode::Zh);
+        assert!(shot.orig_png.is_none());
+        assert!(shot.rendered_png.is_none());
+        assert!(shot.ocr_blocks.is_empty());
+        assert!(shot.result.is_empty());
+        assert!(!shot.streaming);
+    }
+
+    #[test]
+    fn resample_rgba_area_preserves_solid_color_and_exact_dimensions() {
+        // 8x4 solid opaque sky-blue image downsampled to 4x2
+        let mut src = Vec::with_capacity(8 * 4 * 4);
+        for _ in 0..(8 * 4) {
+            src.extend_from_slice(&[56, 146, 240, 255]);
+        }
+        let dst = resample_rgba_area(&src, 8, 4, 4, 2);
+        assert_eq!(dst.len(), 4 * 2 * 4);
+        for px in dst.chunks_exact(4) {
+            assert_eq!(px, &[56, 146, 240, 255]);
         }
     }
 }

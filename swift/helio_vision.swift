@@ -188,8 +188,8 @@ func runRender(imagePath: String, overlaysPath: String, outPath: String) {
         let text = block.translated.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty { continue }
 
-        let padX = max(3.0, block.h * 0.14)
-        let padY = max(2.0, block.h * 0.10)
+        let padX = max(5.0, block.h * 0.18)
+        let padY = max(3.5, block.h * 0.15)
         let rx = max(0.0, block.x - padX)
         let ry = max(0.0, block.y - padY)
         let rw = min(Double(width) - rx, block.w + padX * 2.0)
@@ -206,10 +206,10 @@ func runRender(imagePath: String, overlaysPath: String, outPath: String) {
             h: Int(block.h)
         )
 
-        // Draw seamless background patch covering original text.
-        let radius = min(6.0, rh * 0.25)
+        // Draw fully opaque (alpha = 1.0) background patch so ZERO ghost strokes remain beneath translated text!
+        let radius = min(6.0, rh * 0.22)
         let path = NSBezierPath(roundedRect: patchRect, xRadius: radius, yRadius: radius)
-        NSColor(red: bg.r, green: bg.g, blue: bg.b, alpha: 0.96).setFill()
+        NSColor(red: bg.r, green: bg.g, blue: bg.b, alpha: 1.0).setFill()
         path.fill()
 
         // Choose crisp high-contrast ink based on perceptual luminance.

@@ -882,11 +882,73 @@ fn post_cmd_c_cgevent() {
     }
 }
 
+/// Full macOS NSPasteboard snapshot (preserving PNG/TIFF images, RTF, HTML, text, and custom UTI types)
+/// so synthetic `⌘C` selection grabs NEVER destroy a user's copied screenshot or rich clipboard data!
+#[cfg(target_os = "macos")]
+struct PasteboardSnapshot {
+    entries: Vec<(objc2::rc::Retained<objc2_app_kit::NSPasteboardType>, Vec<u8>)>,
+}
+
+#[cfg(target_os = "macos")]
+fn snapshot_pasteboard() -> PasteboardSnapshot {
+    use objc2_app_kit::NSPasteboard;
+
+    let pb = NSPasteboard::generalPasteboard();
+    let mut entries = Vec::new();
+    if let Some(types) = pb.types() {
+        for ty in types.iter() {
+            // Skip transient/lazy promise types; preserve all real concrete payloads (PNG/TIFF/text/RTF/etc.)
+            let name = ty.to_string();
+            if name.contains("Promise") || name.contains("Transient") {
+                continue;
+            }
+            if let Some(data) = pb.dataForType(&ty) {
+                let bytes = data.to_vec();
+                if !bytes.is_empty() && bytes.len() <= 32 * 1024 * 1024 {
+                    entries.push((ty, bytes));
+                }
+            }
+        }
+    }
+    PasteboardSnapshot { entries }
+}
+
+#[cfg(target_os = "macos")]
+fn restore_pasteboard(snap: &PasteboardSnapshot, expected_change_count: isize) {
+    use objc2_app_kit::NSPasteboard;
+    use objc2_foundation::NSData;
+
+    let pb = NSPasteboard::generalPasteboard();
+    // Never overwrite if the user manually copied something new in the meantime.
+    if pb.changeCount() != expected_change_count {
+        return;
+    }
+    pb.clearContents();
+    for (ty, bytes) in &snap.entries {
+        let data = NSData::with_bytes(bytes);
+        let _ = pb.setData_forType(Some(&data), ty);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn pasteboard_change_count() -> isize {
+    objc2_app_kit::NSPasteboard::generalPasteboard().changeCount()
+}
+
 pub fn grab_selected_text() -> Option<String> {
+    // 1. Primary zero-clipboard path (<1ms): read selection natively via macOS Accessibility API!
+    if let Some(ax_text) = crate::selection_badge::read_ax_selected_text_quick() {
+        return Some(ax_text);
+    }
+
+    // 2. Fallback: preserve ALL pasteboard types (including PNG/TIFF images!) across synthetic Cmd+C.
+    #[cfg(target_os = "macos")]
+    let pb_snap = snapshot_pasteboard();
+
     let mut clipboard = arboard::Clipboard::new().ok()?;
+    #[cfg(not(target_os = "macos"))]
     let previous = clipboard.get_text().ok();
 
-    // Put a short sentinel so we can detect whether Cmd+C actually copied new selection.
     let sentinel = format!(
         "__helio_grab_{}__",
         SystemTime::now()
@@ -896,7 +958,10 @@ pub fn grab_selected_text() -> Option<String> {
     );
     let _ = clipboard.set_text(&sentinel);
 
-    // Primary: instant native CoreGraphics Cmd+C (<2ms, needs only Accessibility permission).
+    #[cfg(target_os = "macos")]
+    let count_after_sentinel = pasteboard_change_count();
+
+    // Primary synthetic copy: instant native CoreGraphics Cmd+C (<2ms, needs only Accessibility permission).
     #[cfg(target_os = "macos")]
     post_cmd_c_cgevent();
 
@@ -911,7 +976,7 @@ pub fn grab_selected_text() -> Option<String> {
         }
     }
 
-    // Fallback: AppleScript System Events in case CGEvent was blocked by app security rules.
+    // Secondary fallback: AppleScript System Events if CGEvent was blocked.
     if grabbed.is_none() {
         let _ = Command::new("osascript")
             .args([
@@ -930,7 +995,18 @@ pub fn grab_selected_text() -> Option<String> {
         }
     }
 
-    // Restore original clipboard content cleanly.
+    // Restore original pasteboard (all types including PNG images!) if unchanged since our copy.
+    #[cfg(target_os = "macos")]
+    {
+        let count_now = pasteboard_change_count();
+        let expected = if grabbed.is_some() {
+            count_now
+        } else {
+            count_after_sentinel
+        };
+        restore_pasteboard(&pb_snap, expected);
+    }
+    #[cfg(not(target_os = "macos"))]
     if let Some(prev) = previous {
         let _ = clipboard.set_text(prev);
     }
@@ -1077,6 +1153,42 @@ fn find_vision_helper() -> Option<PathBuf> {
     None
 }
 
+/// Run a helper process with a bounded wall-clock timeout so cold Apple Vision stalls never hang UI for 30s+.
+fn run_command_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+    label: &str,
+) -> Result<std::process::Output, String> {
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("启动 {label} 失败: {e}"))?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                return child
+                    .wait_with_output()
+                    .map_err(|e| format!("读取 {label} 输出失败: {e}"));
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("{label} 超时（>{} 秒）", timeout.as_secs()));
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(format!("等待 {label} 异常: {e}"));
+            }
+        }
+    }
+}
+
 /// Run macOS Apple Vision OCR (`VNRecognizeTextRequest`) on PNG bytes to extract text blocks + exact pixel rects.
 pub fn run_vision_ocr(png_bytes: &[u8]) -> Result<Vec<OcrBlock>, String> {
     let helper = find_vision_helper().ok_or_else(|| "未找到 helio-vision 辅助组件".to_string())?;
@@ -1087,12 +1199,11 @@ pub fn run_vision_ocr(png_bytes: &[u8]) -> Result<Vec<OcrBlock>, String> {
     let img_path = std::env::temp_dir().join(format!("helio_ocr_{ts}.png"));
     std::fs::write(&img_path, png_bytes).map_err(|e| format!("写入临时截图失败: {e}"))?;
 
-    let output = Command::new(helper)
-        .arg("ocr")
-        .arg(&img_path)
-        .output()
-        .map_err(|e| format!("运行 Apple Vision OCR 失败: {e}"))?;
+    let mut cmd = Command::new(helper);
+    cmd.arg("ocr").arg(&img_path);
+    let output_res = run_command_with_timeout(cmd, Duration::from_secs(12), "Apple Vision OCR");
     let _ = std::fs::remove_file(&img_path);
+    let output = output_res?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1123,16 +1234,22 @@ pub fn render_in_place_overlay(
     let json = serde_json::to_string(blocks).map_err(|e| format!("序列化译文框失败: {e}"))?;
     std::fs::write(&json_path, json).map_err(|e| format!("写入译文框失败: {e}"))?;
 
-    let output = Command::new(helper)
-        .arg("render")
+    let mut cmd = Command::new(helper);
+    cmd.arg("render")
         .arg(&img_path)
         .arg(&json_path)
-        .arg(&out_path)
-        .output()
-        .map_err(|e| format!("原位图译渲染失败: {e}"))?;
+        .arg(&out_path);
+    let output_res = run_command_with_timeout(cmd, Duration::from_secs(10), "原位图译渲染");
 
     let _ = std::fs::remove_file(&img_path);
     let _ = std::fs::remove_file(&json_path);
+    let output = match output_res {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = std::fs::remove_file(&out_path);
+            return Err(e);
+        }
+    };
 
     if !output.status.success() || !out_path.exists() {
         let _ = std::fs::remove_file(&out_path);
