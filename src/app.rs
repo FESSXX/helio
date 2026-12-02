@@ -536,6 +536,7 @@ impl HelioApp {
         self.display_mode = DisplayMode::Editorial;
         macos::set_compact_window_chrome(false);
         macos::set_compact_auto_dismiss(false);
+        macos::set_dock_icon_visible(true);
         if was_compact {
             macos::resize_window_to(840.0, 600.0, self.config.always_on_top);
             macos::show_and_activate_window();
@@ -2502,11 +2503,11 @@ impl HelioApp {
                             if ui
                                 .switch(
                                     &mut self.config.show_in_dock,
-                                    "在程序坞（Dock）中显示应用图标（默认仅常驻顶部菜单栏）",
+                                    "后台与划词气泡模式下也常驻程序坞（默认仅打开主窗口时显示）",
                                 )
                                 .changed()
                             {
-                                macos::set_dock_icon_visible(self.config.show_in_dock);
+                                macos::set_force_dock_icon(self.config.show_in_dock);
                                 config_dirty = true;
                             }
                         });
@@ -3105,7 +3106,7 @@ impl HelioApp {
                                     self.config.save();
                                     macos::set_window_opacity(1.0);
                                     macos::set_window_floating(false);
-                                    macos::set_dock_icon_visible(self.config.show_in_dock);
+                                    macos::set_force_dock_icon(self.config.show_in_dock);
                                     selection_badge::set_enabled(self.config.auto_selection_icon);
                                     retheme = true;
                                     self.pending_toast = Some(String::from("已恢复全部默认设置"));
@@ -3506,7 +3507,12 @@ impl App for HelioApp {
             selection_badge::init(self.bridge.clone(), self.config.auto_selection_icon);
         }
         if !self.titlebar_applied {
-            macos::set_dock_icon_visible(self.config.show_in_dock);
+            let is_compact = self.display_mode == DisplayMode::Compact;
+            macos::set_compact_window_chrome(is_compact);
+            macos::set_force_dock_icon(self.config.show_in_dock);
+            if !is_compact {
+                macos::set_dock_icon_visible(true);
+            }
             macos::apply_unified_titlebar();
             macos::apply_native_liquid_glass(
                 self.config.liquid_glass,

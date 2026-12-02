@@ -8,6 +8,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static COMPACT_AUTO_DISMISS: AtomicBool = AtomicBool::new(false);
 static COMPACT_SHOWN_AT_MS: AtomicU64 = AtomicU64::new(0);
+static FORCE_DOCK_ICON: AtomicBool = AtomicBool::new(false);
+static IN_COMPACT_CHROME: AtomicBool = AtomicBool::new(false);
+
+/// Configure whether the user forced Helio to stay in the Dock even while in Compact bubble / background.
+pub fn set_force_dock_icon(always_show: bool) {
+    FORCE_DOCK_ICON.store(always_show, Ordering::Relaxed);
+    let should_show = always_show || (!IN_COMPACT_CHROME.load(Ordering::Relaxed) && is_any_window_visible());
+    set_dock_icon_visible(should_show);
+}
 
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -48,6 +57,15 @@ pub fn set_compact_window_chrome(compact: bool) {
     use objc2_app_kit::{
         NSApplication, NSWindowButton, NSWindowCollectionBehavior, NSWindowStyleMask,
     };
+
+    IN_COMPACT_CHROME.store(compact, Ordering::Relaxed);
+    // Smart Dynamic Dock: hide from Dock in Compact bubble (unless user forced always-show),
+    // show in Dock when entering the full Editorial studio window!
+    if compact {
+        set_dock_icon_visible(FORCE_DOCK_ICON.load(Ordering::Relaxed));
+    } else if is_any_window_visible() {
+        set_dock_icon_visible(true);
+    }
 
     let Some(mtm) = MainThreadMarker::new() else {
         return;
@@ -390,6 +408,10 @@ pub fn hide_windows_to_background() {
         }
         win.orderOut(None);
     }
+    // Hidden in menu-bar background -> automatically vanish from Dock unless forced always-show.
+    if !FORCE_DOCK_ICON.load(Ordering::Relaxed) {
+        set_dock_icon_visible(false);
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -404,6 +426,10 @@ pub fn show_and_activate_window() {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
+    // Showing full Editorial window -> dynamically restore Dock icon & Cmd+Tab presence!
+    if !IN_COMPACT_CHROME.load(Ordering::Relaxed) {
+        set_dock_icon_visible(true);
+    }
     let app = NSApplication::sharedApplication(mtm);
     for win in app.windows().iter() {
         if !win.styleMask().contains(NSWindowStyleMask::Titled) {
