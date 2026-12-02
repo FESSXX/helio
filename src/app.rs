@@ -874,60 +874,22 @@ impl HelioApp {
     }
 
     // =========================================================================
-    // PLAN 3: SLIM SKY-BLUE ICON RAIL (66px compact rail housing traffic lights)
+    // PLAN 3: SLIM SKY-BLUE ICON RAIL (56px compact rail below traffic lights)
     // =========================================================================
-    fn render_rail_button(
-        ui: &mut Ui<'_>,
-        icon: IconName,
-        label: &str,
-        active: bool,
-        liquid_glass: bool,
-        glass: GlassTokens,
-    ) -> bool {
-        let theme = ui.theme();
-        let icon_color = if active {
-            theme.foreground
+    fn render_rail_button(ui: &mut Ui<'_>, icon: IconName, label: &str, active: bool) -> bool {
+        // Direct native icon-only CPUI Button: uses `icon_leaf` internally so the entire 36×36 area
+        // (both icon pixels and padding) is ONE atomic hit-box with native hover/press animations
+        // and ZERO wrapper double-background!
+        let btn = ui.button(label).icon(icon).icon_only().tooltip(label);
+        if active {
+            btn.outline().clicked()
         } else {
-            theme.muted_foreground
-        };
-        let hover_bg = if liquid_glass {
-            glass.pill_hover
-        } else {
-            theme.surface.alpha(0.55)
-        };
-
-        // Single clean interactive container (ZERO nested button -> ZERO double hover background!)
-        let wrap = ui
-            .column()
-            .size(36, 36)
-            .center()
-            .rounded(if liquid_glass { 11 } else { 10 });
-        let wrap = if active {
-            if liquid_glass {
-                wrap.bg(glass.pill_bg)
-                    .border(1.0, glass.pill_rim)
-                    .shadow(10, 3, glass.pill_shadow)
-            } else {
-                wrap.bg_surface().shadow_sm()
-            }
-        } else {
-            wrap.hover(|s| s.bg(hover_bg))
-        };
-
-        let (_, resp) = wrap.children_with_response(|ui| {
-            ui.icon(icon).size(17).text_color(icon_color);
-        });
-        if resp.hovered() {
-            ui.set_cursor(CursorIcon::Pointer);
+            btn.ghost().clicked()
         }
-        let _ = label;
-        resp.clicked()
     }
 
     fn render_icon_rail(&mut self, ui: &mut Ui<'_>) {
-        let lg = self.config.liquid_glass;
-        let glass = glass_tokens(self.palette);
-        // Slim 56px sky-blue icon rail sitting cleanly BELOW the 40px traffic-light top strip!
+        // Slim 56px sky-blue icon rail sitting cleanly BELOW the 32px traffic-light top strip!
         ui.column()
             .w(56)
             .h_fill()
@@ -941,8 +903,6 @@ impl HelioApp {
                         IconName::Globe,
                         "翻译与精读 (⌘1)",
                         self.rail_page == RailPage::Translate,
-                        lg,
-                        glass,
                     ) {
                         self.rail_page = RailPage::Translate;
                     }
@@ -952,8 +912,6 @@ impl HelioApp {
                         IconName::Crop,
                         "截图原位翻译 (⌘2 / ⌥S)",
                         self.rail_page == RailPage::Screenshot,
-                        lg,
-                        glass,
                     ) {
                         self.rail_page = RailPage::Screenshot;
                     }
@@ -963,8 +921,6 @@ impl HelioApp {
                         IconName::History,
                         "翻译历史 (⌘3)",
                         self.rail_page == RailPage::History,
-                        lg,
-                        glass,
                     ) {
                         self.rail_page = RailPage::History;
                     }
@@ -974,8 +930,6 @@ impl HelioApp {
                         IconName::Star,
                         "生词本 (⌘4)",
                         self.rail_page == RailPage::Vocab,
-                        lg,
-                        glass,
                     ) {
                         self.rail_page = RailPage::Vocab;
                     }
@@ -993,8 +947,6 @@ impl HelioApp {
                     IconName::Settings,
                     settings_tip,
                     self.rail_page == RailPage::Settings,
-                    lg,
-                    glass,
                 ) {
                     self.refresh_permissions();
                     self.rail_page = RailPage::Settings;
@@ -1885,6 +1837,7 @@ impl HelioApp {
                             let is_starred = self.vocab.contains(&item.source);
                             let hover_bg = ui.theme().secondary;
                             let mut action_handled = false;
+                            let mut badge_clicked = false;
                             let (_, resp) = ui
                                 .column()
                                 .w_fill()
@@ -1895,7 +1848,9 @@ impl HelioApp {
                                 .hover(|s| s.bg(hover_bg))
                                 .children_with_response(|ui| {
                                     ui.row().w_fill().items_center().gap(6).children(|ui| {
-                                        ui.badge(&item.target_lang);
+                                        if ui.badge(&item.target_lang).clicked() {
+                                            badge_clicked = true;
+                                        }
                                         ui.text(&item.source).text_sm().muted().truncate();
                                         ui.spacer();
                                         if ui
@@ -1959,7 +1914,7 @@ impl HelioApp {
                                 if resp.hovered() {
                                     ui.set_cursor(CursorIcon::Pointer);
                                 }
-                                if resp.clicked() {
+                                if resp.clicked() || badge_clicked {
                                     load_item = Some((item.source.clone(), item.target.clone()));
                                 }
                             }
