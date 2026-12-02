@@ -1,5 +1,6 @@
 mod app;
 mod config;
+mod doc;
 mod history;
 mod macos;
 mod ocr;

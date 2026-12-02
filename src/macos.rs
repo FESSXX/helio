@@ -1774,6 +1774,46 @@ pub fn save_png_to_desktop(png_bytes: &[u8]) -> Result<String, String> {
     Ok(filename)
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct PdfPageText {
+    pub page: usize,
+    pub text: String,
+}
+
+/// Extract text layer from a PDF file page-by-page using macOS native `PDFKit` via `helio-vision pdf`.
+pub fn extract_pdf_pages(path: &std::path::Path) -> Result<Vec<PdfPageText>, String> {
+    let helper = find_vision_helper().ok_or_else(|| "未找到原生 helio-vision 助手".to_string())?;
+    let output = Command::new(&helper)
+        .arg("pdf")
+        .arg(path)
+        .output()
+        .map_err(|e| format!("调用原生 PDFKit 失败: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "读取 PDF 失败".to_string()
+        } else {
+            stderr
+        });
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str::<Vec<PdfPageText>>(stdout.trim())
+        .map_err(|e| format!("解析 PDF 文本输出失败: {e}"))
+}
+
+pub fn reveal_in_finder(path: &std::path::Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").arg("-R").arg(path).spawn();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(parent) = path.parent() {
+            let _ = Command::new("xdg-open").arg(parent).spawn();
+        }
+    }
+}
+
 pub fn open_url(url: &str) {
     #[cfg(target_os = "macos")]
     {

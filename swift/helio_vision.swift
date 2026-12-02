@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import PDFKit
 import Vision
 
 struct OcrBlock: Codable {
@@ -1232,6 +1233,35 @@ func runInteractiveCapture(outPath: String) {
     }
 }
 
+struct PdfPageResult: Codable {
+    let page: Int
+    let text: String
+}
+
+func runExtractPDF(pdfPath: String) {
+    let url = URL(fileURLWithPath: pdfPath)
+    guard let doc = PDFDocument(url: url) else {
+        fputs("无法打开 PDF 文件：\(pdfPath)\n", stderr)
+        exit(1)
+    }
+    var pages: [PdfPageResult] = []
+    let count = doc.pageCount
+    for i in 0..<count {
+        if let page = doc.page(at: i), let raw = page.string {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                pages.append(PdfPageResult(page: i + 1, text: trimmed))
+            }
+        }
+    }
+    let encoder = JSONEncoder()
+    if let data = try? encoder.encode(pages), let out = String(data: data, encoding: .utf8) {
+        print(out)
+    } else {
+        print("[]")
+    }
+}
+
 let args = CommandLine.arguments
 if args.count >= 3 && args[1] == "ocr" {
     runOCR(imagePath: args[2])
@@ -1239,9 +1269,11 @@ if args.count >= 3 && args[1] == "ocr" {
     runRender(imagePath: args[2], overlaysPath: args[3], outPath: args[4])
 } else if args.count >= 3 && args[1] == "capture" {
     runInteractiveCapture(outPath: args[2])
+} else if args.count >= 3 && args[1] == "pdf" {
+    runExtractPDF(pdfPath: args[2])
 } else if args.count >= 2 && args[1] == "daemon" {
     runDaemon()
 } else {
-    fputs("Usage:\n  helio-vision ocr <image.png>\n  helio-vision render <image.png> <overlays.json> <out.png>\n  helio-vision capture <out.png>\n  helio-vision daemon\n", stderr)
+    fputs("Usage:\n  helio-vision ocr <image.png>\n  helio-vision render <image.png> <overlays.json> <out.png>\n  helio-vision capture <out.png>\n  helio-vision pdf <doc.pdf>\n  helio-vision daemon\n", stderr)
     exit(2)
 }

@@ -1,15 +1,18 @@
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use cpui::{
-    App, Appearance, Bitmap, CursorIcon, IconName, Key, Rect, Response, Shortcut, Theme, Ui, Waker,
-    Widget, Window,
+    App, Appearance, Bitmap, CursorIcon, FileDialog, IconName, Key, Rect, Response, Shortcut,
+    Theme, Ui, Waker, Widget, Window,
 };
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 use crate::config::{AppConfig, OcrProvider, TranslateProvider, TtsProvider};
+use crate::doc::{DocFormat, ExportMode, LoadedDocument, SegmentStatus};
 use crate::history::HistoryStore;
 use crate::macos;
 use crate::ocr;
@@ -44,9 +47,17 @@ impl DisplayMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RailPage {
     Translate,
+    Doc,
     History,
     Vocab,
     Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DocViewFilter {
+    Bilingual,
+    TargetOnly,
+    ErrorsOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +137,32 @@ pub enum AsyncEvent {
         req_id: u64,
         source_text: String,
         engine_badge: String,
+    },
+    // --- Document Translation Events ---
+    DocLoaded {
+        job_id: u64,
+        doc: LoadedDocument,
+    },
+    DocLoadError {
+        job_id: u64,
+        message: String,
+    },
+    DocSegmentStarted {
+        job_id: u64,
+        seg_id: usize,
+    },
+    DocSegmentDone {
+        job_id: u64,
+        seg_id: usize,
+        translated: String,
+    },
+    DocSegmentError {
+        job_id: u64,
+        seg_id: usize,
+        message: String,
+    },
+    DocJobFinished {
+        job_id: u64,
     },
     // --- General ---
     ApiTestFinished(Result<u128, String>),
@@ -287,6 +324,36 @@ fn current_screenshot_capture_gen() -> u64 {
     GLOBAL_SHOT_CAPTURE_GEN.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+struct DocSession {
+    job_id: u64,
+    doc: Option<LoadedDocument>,
+    loading_file: bool,
+    load_error: Option<String>,
+    translating: bool,
+    target_lang: LangCode,
+    view_filter: DocViewFilter,
+    pending_export_mode: Option<ExportMode>,
+    last_exported_path: Option<PathBuf>,
+    active_task: Option<JoinHandle<()>>,
+}
+
+impl DocSession {
+    fn new() -> Self {
+        Self {
+            job_id: 0,
+            doc: None,
+            loading_file: false,
+            load_error: None,
+            translating: false,
+            target_lang: LangCode::Zh,
+            view_filter: DocViewFilter::Bilingual,
+            pending_export_mode: None,
+            last_exported_path: None,
+            active_task: None,
+        }
+    }
+}
+
 pub struct HelioApp {
     rt: Arc<Runtime>,
     bridge: Arc<SharedBridge>,
@@ -345,6 +412,9 @@ pub struct HelioApp {
     gloss_cache: VecDeque<((String, LangCode), GlossAnalysis)>,
     source_editing: bool,
     ocr_badge: String,
+
+    // Document translation workspace (MD / TXT / SRT / VTT / DOCX / PDF)
+    doc_session: DocSession,
 
     // History, Vocabulary book & live permissions
     history: HistoryStore,
@@ -417,6 +487,7 @@ impl HelioApp {
             gloss_cache: VecDeque::with_capacity(16),
             source_editing: false,
             ocr_badge: String::new(),
+            doc_session: DocSession::new(),
             direct_replace_task: None,
             history: HistoryStore::load(),
             history_query: String::new(),
@@ -1066,6 +1137,206 @@ impl HelioApp {
         }));
     }
 
+    // =========================================================================
+    // DOCUMENT TRANSLATION ORCHESTRATION (MD / TXT / SRT / VTT / DOCX / PDF)
+    // =========================================================================
+    fn load_document_from_path(&mut self, path: PathBuf) {
+        if self.display_mode == DisplayMode::Compact {
+            self.enter_editorial();
+        }
+        self.rail_page = RailPage::Doc;
+        if let Some(t) = self.doc_session.active_task.take() {
+            t.abort();
+        }
+        self.doc_session.job_id += 1;
+        let job_id = self.doc_session.job_id;
+        self.doc_session.loading_file = true;
+        self.doc_session.translating = false;
+        self.doc_session.load_error = None;
+        self.doc_session.last_exported_path = None;
+        self.doc_session.view_filter = DocViewFilter::Bilingual;
+
+        let bridge = self.bridge.clone();
+        self.rt.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || LoadedDocument::load(&path)).await;
+            match res {
+                Ok(Ok(doc)) => bridge.push(AsyncEvent::DocLoaded { job_id, doc }),
+                Ok(Err(message)) => bridge.push(AsyncEvent::DocLoadError { job_id, message }),
+                Err(e) => bridge.push(AsyncEvent::DocLoadError {
+                    job_id,
+                    message: format!("后台解析文档失败: {e}"),
+                }),
+            }
+        });
+    }
+
+    fn stop_doc_translation(&mut self) {
+        self.doc_session.job_id += 1;
+        if let Some(t) = self.doc_session.active_task.take() {
+            t.abort();
+        }
+        self.doc_session.translating = false;
+        if let Some(doc) = &mut self.doc_session.doc {
+            for seg in &mut doc.segments {
+                if matches!(seg.status, SegmentStatus::Translating) {
+                    seg.status = SegmentStatus::Pending;
+                }
+            }
+        }
+        self.pending_toast = Some(String::from("已暂停文档翻译（已译段落已保留）"));
+    }
+
+    fn start_doc_translation(&mut self, only_pending_or_error: bool) {
+        let Some(doc) = &mut self.doc_session.doc else {
+            return;
+        };
+        let doc_format = doc.format;
+        if let Some(t) = self.doc_session.active_task.take() {
+            t.abort();
+        }
+
+        let mut work: Vec<(usize, String)> = Vec::new();
+        for seg in &mut doc.segments {
+            let should_run = if only_pending_or_error {
+                !matches!(seg.status, SegmentStatus::Done)
+            } else {
+                true
+            };
+            if should_run {
+                seg.status = SegmentStatus::Pending;
+                if !only_pending_or_error {
+                    seg.translated.clear();
+                }
+                work.push((seg.id, seg.source.clone()));
+            }
+        }
+        if work.is_empty() {
+            self.pending_toast = Some(String::from("全部段落已完成翻译 ✓"));
+            return;
+        }
+
+        self.doc_session.job_id += 1;
+        let job_id = self.doc_session.job_id;
+        self.doc_session.translating = true;
+        self.doc_session.last_exported_path = None;
+
+        let (api_base, api_key, model_override, _) = self.active_engine();
+        let target_lang = self.doc_session.target_lang;
+        let model = self.model;
+        let glossary = self.config.merged_glossary(&self.glossary);
+        let style_instr = self.effective_instruction();
+        let doc_extra = match doc_format {
+            DocFormat::Markdown => "保持 Markdown 行内格式（如 `代码`、**加粗**、[链接](url) 与表格竖线 |）完整，不要添加额外说明",
+            DocFormat::Srt | DocFormat::Vtt => "作为影视字幕精准自然翻译，简练流畅，仅输出字幕译文",
+            _ => "保持段落语义连贯与专业准确，直接输出译文，不要添加额外解释",
+        };
+        let instruction = if style_instr.is_empty() {
+            doc_extra.to_string()
+        } else {
+            format!("{style_instr}\n{doc_extra}")
+        };
+        let concurrency = if self.config.translate_provider == TranslateProvider::ZhipuFree {
+            1
+        } else {
+            3
+        };
+        let bridge = self.bridge.clone();
+
+        self.doc_session.active_task = Some(self.rt.spawn(async move {
+            let sem = Arc::new(Semaphore::new(concurrency));
+            let mut handles = Vec::with_capacity(work.len());
+            for (seg_id, source) in work {
+                let Ok(permit) = sem.clone().acquire_owned().await else {
+                    break;
+                };
+                let api_base = api_base.clone();
+                let api_key = api_key.clone();
+                let model_override = model_override.clone();
+                let glossary = glossary.clone();
+                let instruction = instruction.clone();
+                let bridge = bridge.clone();
+
+                handles.push(tokio::spawn(async move {
+                    let _permit = permit;
+                    bridge.push(AsyncEvent::DocSegmentStarted { job_id, seg_id });
+                    let req = TranslateRequest {
+                        api_base,
+                        api_key,
+                        model_override,
+                        text: source,
+                        source_lang: LangCode::Auto,
+                        target_lang,
+                        model,
+                        glossary,
+                        instruction,
+                    };
+                    match stream_translate(req, |_| {}).await {
+                        Ok(translated) => bridge.push(AsyncEvent::DocSegmentDone {
+                            job_id,
+                            seg_id,
+                            translated,
+                        }),
+                        Err(message) => bridge.push(AsyncEvent::DocSegmentError {
+                            job_id,
+                            seg_id,
+                            message,
+                        }),
+                    }
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
+            }
+            macos::trim_idle_memory();
+            bridge.push(AsyncEvent::DocJobFinished { job_id });
+        }));
+    }
+
+    fn retry_doc_segment(&mut self, seg_id: usize) {
+        let Some(doc) = &mut self.doc_session.doc else {
+            return;
+        };
+        let Some(seg) = doc.segments.get_mut(seg_id) else {
+            return;
+        };
+        let source = seg.source.clone();
+        seg.status = SegmentStatus::Translating;
+
+        let job_id = self.doc_session.job_id;
+        let (api_base, api_key, model_override, _) = self.active_engine();
+        let target_lang = self.doc_session.target_lang;
+        let model = self.model;
+        let glossary = self.config.merged_glossary(&self.glossary);
+        let instruction = self.effective_instruction();
+        let bridge = self.bridge.clone();
+
+        self.rt.spawn(async move {
+            let req = TranslateRequest {
+                api_base,
+                api_key,
+                model_override,
+                text: source,
+                source_lang: LangCode::Auto,
+                target_lang,
+                model,
+                glossary,
+                instruction,
+            };
+            match stream_translate(req, |_| {}).await {
+                Ok(translated) => bridge.push(AsyncEvent::DocSegmentDone {
+                    job_id,
+                    seg_id,
+                    translated,
+                }),
+                Err(message) => bridge.push(AsyncEvent::DocSegmentError {
+                    job_id,
+                    seg_id,
+                    message,
+                }),
+            }
+        });
+    }
+
     fn drain_events(&mut self) {
         for ev in self.bridge.drain() {
             match ev {
@@ -1242,6 +1513,75 @@ impl HelioApp {
                         && self.config.translate_provider != TranslateProvider::ZhipuFree
                     {
                         self.start_gloss();
+                    }
+                }
+                // --- Document Translation Events ---
+                AsyncEvent::DocLoaded { job_id, doc } if job_id == self.doc_session.job_id => {
+                    self.doc_session.loading_file = false;
+                    self.doc_session.load_error = None;
+                    let sample: String = doc
+                        .segments
+                        .iter()
+                        .take(3)
+                        .map(|s| s.source.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    self.doc_session.target_lang =
+                        smart_target_for(&sample, self.doc_session.target_lang, LangCode::Auto);
+                    let count = doc.segments.len();
+                    let name = doc.file_name.clone();
+                    self.doc_session.doc = Some(doc);
+                    self.pending_toast = Some(format!("已载入「{name}」共 {count} 段，点击开始翻译"));
+                }
+                AsyncEvent::DocLoadError { job_id, message }
+                    if job_id == self.doc_session.job_id =>
+                {
+                    self.doc_session.loading_file = false;
+                    self.doc_session.load_error = Some(message);
+                }
+                AsyncEvent::DocSegmentStarted { job_id, seg_id }
+                    if job_id == self.doc_session.job_id =>
+                {
+                    if let Some(doc) = &mut self.doc_session.doc {
+                        if let Some(seg) = doc.segments.get_mut(seg_id) {
+                            seg.status = SegmentStatus::Translating;
+                        }
+                    }
+                }
+                AsyncEvent::DocSegmentDone {
+                    job_id,
+                    seg_id,
+                    translated,
+                } if job_id == self.doc_session.job_id => {
+                    if let Some(doc) = &mut self.doc_session.doc {
+                        if let Some(seg) = doc.segments.get_mut(seg_id) {
+                            seg.translated = translated;
+                            seg.status = SegmentStatus::Done;
+                        }
+                    }
+                }
+                AsyncEvent::DocSegmentError {
+                    job_id,
+                    seg_id,
+                    message,
+                } if job_id == self.doc_session.job_id => {
+                    if let Some(doc) = &mut self.doc_session.doc {
+                        if let Some(seg) = doc.segments.get_mut(seg_id) {
+                            seg.status = SegmentStatus::Error(message);
+                        }
+                    }
+                }
+                AsyncEvent::DocJobFinished { job_id } if job_id == self.doc_session.job_id => {
+                    self.doc_session.translating = false;
+                    if let Some(doc) = &self.doc_session.doc {
+                        let done = doc.done_count();
+                        let total = doc.segments.len();
+                        let errs = doc.error_count();
+                        self.pending_toast = Some(if errs == 0 {
+                            format!("文档翻译完成 ✓（{done}/{total} 段）")
+                        } else {
+                            format!("翻译结束：{done}/{total} 段成功，{errs} 段失败可重试")
+                        });
                     }
                 }
                 // --- General ---
@@ -1434,8 +1774,17 @@ impl HelioApp {
 
                     if Self::render_rail_button(
                         ui,
+                        IconName::FileText,
+                        "文档翻译 (⌘2)",
+                        self.rail_page == RailPage::Doc,
+                    ) {
+                        self.rail_page = RailPage::Doc;
+                    }
+
+                    if Self::render_rail_button(
+                        ui,
                         IconName::History,
-                        "翻译历史 (⌘2)",
+                        "翻译历史 (⌘3)",
                         self.rail_page == RailPage::History,
                     ) {
                         self.rail_page = RailPage::History;
@@ -1444,7 +1793,7 @@ impl HelioApp {
                     if Self::render_rail_button(
                         ui,
                         IconName::Star,
-                        "生词本 (⌘3)",
+                        "生词本 (⌘4)",
                         self.rail_page == RailPage::Vocab,
                     ) {
                         self.rail_page = RailPage::Vocab;
@@ -2192,6 +2541,588 @@ impl HelioApp {
                     }
                 }
             });
+    }
+
+    fn render_doc_lang_target_btn(&mut self, ui: &mut Ui<'_>) {
+        let trigger = ui
+            .button(self.doc_session.target_lang.short_label())
+            .icon_end(IconName::ChevronDown)
+            .ghost()
+            .small()
+            .response();
+        ui.dropdown_menu(&trigger).children(|ui| {
+            for (code, name) in LangCode::TARGET_OPTIONS {
+                let item_label = if self.doc_session.target_lang == code {
+                    format!("✓ {name}")
+                } else {
+                    format!("   {name}")
+                };
+                if ui.menu_item(item_label).clicked() {
+                    self.doc_session.target_lang = code;
+                }
+            }
+        });
+    }
+
+    fn doc_target_file_tag(lang: LangCode) -> &'static str {
+        match lang {
+            LangCode::Zh => "zh",
+            LangCode::En => "en",
+            LangCode::Ja => "ja",
+            LangCode::Ko => "ko",
+            LangCode::Fr => "fr",
+            LangCode::De => "de",
+            LangCode::Auto => "translated",
+        }
+    }
+
+    fn render_doc_page(&mut self, ui: &mut Ui<'_>) {
+        // Consume native open/save dialog results first
+        if let Some(paths) = ui.file_dialog_result("doc_open") {
+            if let Some(path) = paths.first().cloned() {
+                self.load_document_from_path(path);
+            }
+        }
+        if let Some(paths) = ui.file_dialog_result("doc_save") {
+            if let Some(out_path) = paths.first().cloned() {
+                let mode = self
+                    .doc_session
+                    .pending_export_mode
+                    .take()
+                    .unwrap_or(ExportMode::Bilingual);
+                if let Some(doc) = &self.doc_session.doc {
+                    match doc.export_to_path(&out_path, mode) {
+                        Ok(()) => {
+                            let fname = out_path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("文档")
+                                .to_string();
+                            self.doc_session.last_exported_path = Some(out_path);
+                            self.pending_toast = Some(format!("已导出「{fname}」✓"));
+                        }
+                        Err(e) => {
+                            self.pending_toast = Some(format!("导出失败：{e}"));
+                        }
+                    }
+                }
+            }
+        }
+
+        let (win_w, _) = ui.window_size();
+        let narrow = win_w < 640.0;
+        let very_narrow = win_w < 540.0;
+        let hpad: f32 = if narrow { 12.0 } else { 24.0 };
+
+        let mut want_open_dialog = false;
+        let mut want_start_all = false;
+        let mut want_resume = false;
+        let mut want_stop = false;
+        let mut want_clear = false;
+        let mut want_export: Option<ExportMode> = None;
+        let mut want_copy_all: Option<ExportMode> = None;
+        let mut retry_seg_id: Option<usize> = None;
+
+        let doc_meta = self.doc_session.doc.as_ref().map(|d| {
+            (
+                d.file_name.clone(),
+                d.format,
+                d.segments.len(),
+                d.done_count(),
+                d.error_count(),
+                d.total_chars(),
+            )
+        });
+
+        // Unified 48px Sheet Top Bar
+        ui.row()
+            .w_fill()
+            .h(if very_narrow { 44 } else { 48 })
+            .px(hpad)
+            .items_center()
+            .gap(if narrow { 6 } else { 8 })
+            .children(|ui| {
+                if !very_narrow {
+                    ui.text("译为").text_sm().muted();
+                }
+                self.render_doc_lang_target_btn(ui);
+
+                if let Some((_, fmt, total, _, _, _)) = &doc_meta {
+                    if !very_narrow {
+                        ui.badge(format!("{} · {} 段", fmt.badge(), total));
+                    }
+                }
+
+                ui.spacer();
+
+                if ui
+                    .button(if narrow { "打开" } else { "选择文件" })
+                    .icon(IconName::FolderOpen)
+                    .small()
+                    .tooltip("选择本地文档（支持 MD / TXT / SRT / VTT / DOCX / PDF）")
+                    .clicked()
+                {
+                    want_open_dialog = true;
+                }
+
+                if let Some((_, _, total, done, errs, _)) = doc_meta {
+                    if self.doc_session.translating {
+                        if ui
+                            .button("停止")
+                            .icon(IconName::Stop)
+                            .small()
+                            .tooltip("暂停文档翻译，已译段落会保留")
+                            .clicked()
+                        {
+                            want_stop = true;
+                        }
+                    } else if done > 0 && done < total {
+                        if ui
+                            .button(if errs > 0 { "重试/继续" } else { "继续翻译" })
+                            .icon(IconName::Play)
+                            .primary()
+                            .small()
+                            .clicked()
+                        {
+                            want_resume = true;
+                        }
+                    } else if done == total && total > 0 {
+                        if ui
+                            .button("重新翻译")
+                            .icon(IconName::Refresh)
+                            .small()
+                            .clicked()
+                        {
+                            want_start_all = true;
+                        }
+                    } else if ui
+                        .button("开始翻译")
+                        .icon(IconName::Play)
+                        .primary()
+                        .small()
+                        .clicked()
+                    {
+                        want_start_all = true;
+                    }
+                }
+            });
+
+        ui.separator();
+
+        // Live drag-over hint banner when dragging a file over Helio
+        if ui.files_hovering() {
+            ui.row()
+                .w_fill()
+                .px(hpad)
+                .py(10)
+                .bg_muted()
+                .items_center()
+                .gap(8)
+                .children(|ui| {
+                    ui.badge("拖放导入").primary();
+                    ui.text("松开鼠标即可载入文档（支持 MD / TXT / SRT / VTT / DOCX / PDF）")
+                        .text_sm()
+                        .font_semibold();
+                });
+            ui.separator();
+        }
+
+        // Document summary & progress strip when a document is loaded
+        if let Some((ref fname, fmt, total, done, errs, chars)) = doc_meta {
+            ui.column()
+                .w_fill()
+                .px(hpad)
+                .py(12)
+                .gap(8)
+                .children(|ui| {
+                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                        ui.text(fname).font_semibold().truncate();
+                        ui.badge(fmt.badge());
+                        if !very_narrow {
+                            ui.text(format!("{done}/{total} 段 · 约 {chars} 字"))
+                                .text_sm()
+                                .muted();
+                        }
+                        if errs > 0 {
+                            ui.badge(format!("{errs} 段失败"));
+                        }
+                        ui.spacer();
+                        if !self.doc_session.translating {
+                            if ui
+                                .button("清空")
+                                .icon(IconName::Trash)
+                                .icon_only()
+                                .ghost()
+                                .small()
+                                .tooltip("关闭当前文档")
+                                .clicked()
+                            {
+                                want_clear = true;
+                            }
+                        }
+                    });
+
+                    if total > 0 && (self.doc_session.translating || done > 0) {
+                        let frac = (done as f64 / total as f64).clamp(0.0, 1.0);
+                        ui.progress(frac);
+                    }
+
+                    ui.row().w_fill().items_center().gap(6).children(|ui| {
+                        let filters = [
+                            (DocViewFilter::Bilingual, "双语对照"),
+                            (DocViewFilter::TargetOnly, "仅看译文"),
+                        ];
+                        for (f, label) in filters {
+                            let active = self.doc_session.view_filter == f;
+                            let btn = if active {
+                                ui.button(label).small()
+                            } else {
+                                ui.button(label).ghost().small()
+                            };
+                            if btn.clicked() {
+                                self.doc_session.view_filter = f;
+                            }
+                        }
+                        if errs > 0 {
+                            let active = self.doc_session.view_filter == DocViewFilter::ErrorsOnly;
+                            let lbl = format!("失败段 ({errs})");
+                            let btn = if active {
+                                ui.button(lbl).small()
+                            } else {
+                                ui.button(lbl).ghost().small()
+                            };
+                            if btn.clicked() {
+                                self.doc_session.view_filter = DocViewFilter::ErrorsOnly;
+                            }
+                        }
+                        ui.spacer();
+                        if errs > 0 && !self.doc_session.translating {
+                            if ui
+                                .button("重试失败段")
+                                .icon(IconName::Refresh)
+                                .ghost()
+                                .small()
+                                .clicked()
+                            {
+                                want_resume = true;
+                            }
+                        }
+                    });
+                });
+            ui.separator();
+        }
+
+        // Scrollable Body: Empty dropzone OR live paragraph-by-paragraph bilingual preview
+        ui.scroll()
+            .fill()
+            .px(hpad)
+            .py(16)
+            .gap(10)
+            .children(|ui| {
+                if self.doc_session.loading_file {
+                    ui.column()
+                        .w_fill()
+                        .py(36)
+                        .gap(10)
+                        .items_center()
+                        .children(|ui| {
+                            ui.text("正在解析文档结构与段落…").font_semibold();
+                            ui.text("PDF 文件通过 macOS 原生 PDFKit 提取并自动重排断行")
+                                .text_sm()
+                                .muted();
+                        });
+                    return;
+                }
+
+                if let Some(err) = self.doc_session.load_error.clone() {
+                    let danger = ui.theme().danger;
+                    ui.row()
+                        .w_fill()
+                        .p(12)
+                        .bg_muted()
+                        .rounded(10)
+                        .items_center()
+                        .gap(8)
+                        .children(|ui| {
+                            ui.text(err).text_sm().text_color(danger);
+                        });
+                }
+
+                if let Some(doc) = &self.doc_session.doc {
+                    let filter = self.doc_session.view_filter;
+                    let mut shown = 0usize;
+                    for seg in &doc.segments {
+                        if filter == DocViewFilter::ErrorsOnly
+                            && !matches!(seg.status, SegmentStatus::Error(_))
+                        {
+                            continue;
+                        }
+                        shown += 1;
+                        let seg_id = seg.id;
+                        let seg_label = seg.label.clone();
+                        let seg_src = seg.source.clone();
+                        let seg_tr = seg.translated.clone();
+                        let seg_status = seg.status.clone();
+
+                        ui.column()
+                            .w_fill()
+                            .px(14)
+                            .py(11)
+                            .gap(6)
+                            .bg_muted()
+                            .rounded(10)
+                            .children(|ui| {
+                                ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                    ui.badge(&seg_label);
+                                    match &seg_status {
+                                        SegmentStatus::Pending => {
+                                            ui.text("待翻译").text_sm().muted();
+                                        }
+                                        SegmentStatus::Translating => {
+                                            ui.badge("翻译中…").primary();
+                                        }
+                                        SegmentStatus::Done => {}
+                                        SegmentStatus::Error(_) => {
+                                            let danger = ui.theme().danger;
+                                            ui.text("翻译失败").text_sm().text_color(danger);
+                                        }
+                                    }
+                                    ui.spacer();
+                                    if matches!(seg_status, SegmentStatus::Error(_)) {
+                                        if ui
+                                            .button("重试")
+                                            .icon(IconName::Refresh)
+                                            .ghost()
+                                            .small()
+                                            .clicked()
+                                        {
+                                            retry_seg_id = Some(seg_id);
+                                        }
+                                    }
+                                    if !seg_tr.trim().is_empty() {
+                                        if ui
+                                            .button("复制")
+                                            .icon(IconName::Copy)
+                                            .icon_only()
+                                            .ghost()
+                                            .small()
+                                            .tooltip("复制此段译文")
+                                            .clicked()
+                                        {
+                                            ui.copy_text(&seg_tr);
+                                            self.pending_toast =
+                                                Some(String::from("已复制该段译文"));
+                                        }
+                                    }
+                                });
+
+                                if filter != DocViewFilter::TargetOnly {
+                                    ui.text(&seg_src).text_sm().muted();
+                                }
+
+                                match &seg_status {
+                                    SegmentStatus::Done if !seg_tr.trim().is_empty() => {
+                                        ui.text(&seg_tr).text_size(self.font_size as f32);
+                                    }
+                                    SegmentStatus::Translating => {
+                                        ui.text("正在生成该段译文…").text_sm().muted();
+                                    }
+                                    SegmentStatus::Error(err) => {
+                                        let danger = ui.theme().danger;
+                                        ui.text(err).text_sm().text_color(danger);
+                                    }
+                                    _ => {
+                                        if filter == DocViewFilter::TargetOnly {
+                                            ui.text("（尚未翻译）").text_sm().muted();
+                                        }
+                                    }
+                                }
+                            });
+                    }
+                    if shown == 0 {
+                        ui.text("当前筛选条件下没有匹配段落 ✓").muted();
+                    }
+                } else {
+                    // Clean Editorial Empty State & Dropzone
+                    ui.column()
+                        .w_fill()
+                        .py(22)
+                        .px(16)
+                        .gap(12)
+                        .items_center()
+                        .children(|ui| {
+                            if let Some(icon) = &self.app_icon {
+                                ui.image(icon).size(44.0, 44.0);
+                            }
+                            ui.heading("文档双语翻译与原格式导出");
+                            ui.text("将文件直接拖入 Helio 窗口，或点击下方按钮选择本地文档")
+                                .text_sm()
+                                .muted();
+                            ui.flow().gap(6).children(|ui| {
+                                for fmt in ["MD", "TXT", "SRT", "VTT", "DOCX", "PDF"] {
+                                    ui.badge(fmt);
+                                }
+                            });
+                            if ui
+                                .button("选择本地文档…")
+                                .icon(IconName::FolderOpen)
+                                .primary()
+                                .clicked()
+                            {
+                                want_open_dialog = true;
+                            }
+                            ui.column()
+                                .w_fill()
+                                .p(14)
+                                .gap(5)
+                                .bg_muted()
+                                .rounded(10)
+                                .children(|ui| {
+                                    ui.text("• Markdown：自动保护代码块、YAML Frontmatter、标题与列表结构")
+                                        .text_sm()
+                                        .muted();
+                                    ui.text("• Word (.docx)：纯原生 XML 替换，完整保留字体样式、表格与图片")
+                                        .text_sm()
+                                        .muted();
+                                    ui.text("• 字幕 (.srt / .vtt)：严格保留序号与时间轴，一键导出双语字幕")
+                                        .text_sm()
+                                        .muted();
+                                    ui.text("• PDF：复用 macOS 原生 PDFKit 零膨胀提取并智能重排断行，导出双语 MD")
+                                        .text_sm()
+                                        .muted();
+                                });
+                        });
+                }
+            });
+
+        // Unified 48px Export Footer when a document is loaded
+        if let Some((_, fmt, _, done, _, _)) = doc_meta {
+            ui.separator();
+            ui.row()
+                .w_fill()
+                .h(48)
+                .px(hpad)
+                .gap(if narrow { 6 } else { 8 })
+                .items_center()
+                .children(|ui| {
+                    if let Some(exported) = self.doc_session.last_exported_path.clone() {
+                        if ui
+                            .button("在访达中显示")
+                            .icon(IconName::FolderOpen)
+                            .ghost()
+                            .small()
+                            .clicked()
+                        {
+                            macos::reveal_in_finder(&exported);
+                        }
+                    } else {
+                        let export_hint = match fmt {
+                            DocFormat::Docx => "导出保留原 Word 排版 (.docx)",
+                            DocFormat::Pdf => "导出为整洁 Markdown (.md)",
+                            DocFormat::Srt | DocFormat::Vtt => "导出保留时间轴字幕",
+                            _ => "导出保留原文排版结构",
+                        };
+                        if !very_narrow {
+                            ui.text(export_hint).text_sm().muted().truncate();
+                        }
+                    }
+
+                    ui.spacer();
+
+                    if ui
+                        .button(if narrow { "复制" } else { "复制译文" })
+                        .icon(IconName::Copy)
+                        .ghost()
+                        .small()
+                        .disabled(done == 0)
+                        .clicked()
+                    {
+                        want_copy_all = Some(ExportMode::TargetOnly);
+                    }
+
+                    if ui
+                        .button(if narrow { "双语导出" } else { "导出双语" })
+                        .icon(IconName::Download)
+                        .small()
+                        .disabled(done == 0)
+                        .tooltip("导出原文 + 译文对照文件")
+                        .clicked()
+                    {
+                        want_export = Some(ExportMode::Bilingual);
+                    }
+
+                    let exp_target = ui
+                        .button(if narrow { "译文导出" } else { "导出译文" })
+                        .icon(IconName::Download)
+                        .small()
+                        .disabled(done == 0)
+                        .tooltip("导出纯译文文件");
+                    let exp_target = if done > 0 && !self.doc_session.translating {
+                        exp_target.primary()
+                    } else {
+                        exp_target
+                    };
+                    if exp_target.clicked() {
+                        want_export = Some(ExportMode::TargetOnly);
+                    }
+                });
+        }
+
+        // Execute deferred UI actions cleanly outside borrow closures
+        if want_open_dialog {
+            let dialog = FileDialog::open_file()
+                .title("选择要翻译的文档")
+                .filter("支持文档", &["md", "markdown", "txt", "srt", "vtt", "docx", "pdf"]);
+            ui.show_file_dialog("doc_open", dialog);
+        }
+        if want_stop {
+            self.stop_doc_translation();
+        }
+        if want_start_all {
+            self.start_doc_translation(false);
+        }
+        if want_resume {
+            self.start_doc_translation(true);
+        }
+        if want_clear {
+            self.doc_session.job_id += 1;
+            if let Some(t) = self.doc_session.active_task.take() {
+                t.abort();
+            }
+            self.doc_session.doc = None;
+            self.doc_session.translating = false;
+            self.doc_session.load_error = None;
+            self.doc_session.last_exported_path = None;
+        }
+        if let Some(seg_id) = retry_seg_id {
+            self.retry_doc_segment(seg_id);
+        }
+        if let Some(mode) = want_copy_all {
+            if let Some(doc) = &self.doc_session.doc {
+                let text = doc.render_copy_text(mode);
+                ui.copy_text(&text);
+                self.pending_toast = Some(String::from("已复制全文译文"));
+            }
+        }
+        if let Some(mode) = want_export {
+            if let Some(doc) = &self.doc_session.doc {
+                self.doc_session.pending_export_mode = Some(mode);
+                let tag = Self::doc_target_file_tag(self.doc_session.target_lang);
+                let fname = doc.suggested_export_filename(tag, mode);
+                let ext = doc.format.export_extension();
+                let mut dialog = FileDialog::save_file()
+                    .title(match mode {
+                        ExportMode::Bilingual => "导出双语对照文档",
+                        ExportMode::TargetOnly => "导出译文文档",
+                    })
+                    .file_name(fname)
+                    .filter(doc.format.badge(), &[ext]);
+                if let Some(parent) = doc.path.parent() {
+                    dialog = dialog.directory(parent);
+                }
+                ui.show_file_dialog("doc_save", dialog);
+            }
+        }
     }
 
     fn render_history_page(&mut self, ui: &mut Ui<'_>) {
@@ -3318,7 +4249,7 @@ impl HelioApp {
                                     ("⌥S", "区域框选截图文字识别与翻译"),
                                     ("⌘↩", "立即触发翻译"),
                                     ("⌘⇧C", "一键复制当前译文"),
-                                    ("⌘1 ~ ⌘3 / ⌘,", "快速切换各功能页面与设置"),
+                                    ("⌘1 ~ ⌘4 / ⌘,", "快速切换翻译/文档/历史/生词本与设置"),
                                     ("Esc", "收起极简悬浮窗到后台"),
                                 ] {
                                     ui.row().gap(8).items_center().children(|ui| {
@@ -3489,6 +4420,7 @@ impl HelioApp {
 
         let page_title = match self.rail_page {
             RailPage::Translate => "翻译与精读",
+            RailPage::Doc => "文档翻译",
             RailPage::History => "翻译历史",
             RailPage::Vocab => "生词本",
             RailPage::Settings => "偏好设置",
@@ -3527,6 +4459,7 @@ impl HelioApp {
                     };
                     sheet.children(|ui| match self.rail_page {
                         RailPage::Translate => self.render_translate_page(ui),
+                        RailPage::Doc => self.render_doc_page(ui),
                         RailPage::History => self.render_history_page(ui),
                         RailPage::Vocab => self.render_vocab_page(ui),
                         RailPage::Settings => self.render_settings_page(ui),
@@ -3819,14 +4752,17 @@ impl HelioApp {
             ui.copy_text(&self.result);
             self.pending_toast = Some(String::from("已复制译文 (⌘⇧C)"));
         }
-        // ⌘1..⌘3 & ⌘,: switch rail pages cleanly
+        // ⌘1..⌘4 & ⌘,: switch rail pages cleanly
         if ui.shortcut_pressed(Shortcut::command('1')) {
             self.enter_editorial();
             self.rail_page = RailPage::Translate;
         } else if ui.shortcut_pressed(Shortcut::command('2')) {
             self.enter_editorial();
-            self.rail_page = RailPage::History;
+            self.rail_page = RailPage::Doc;
         } else if ui.shortcut_pressed(Shortcut::command('3')) {
+            self.enter_editorial();
+            self.rail_page = RailPage::History;
+        } else if ui.shortcut_pressed(Shortcut::command('4')) {
             self.enter_editorial();
             self.rail_page = RailPage::Vocab;
         } else if ui.shortcut_pressed(Shortcut::command(',')) {
@@ -3889,6 +4825,16 @@ impl App for HelioApp {
         self.drain_events();
         self.sync_compact_bubble_height();
         self.handle_shortcuts(ui);
+
+        // Global Finder Drag-and-Drop: dropping a supported document anywhere onto Helio loads it directly!
+        let dropped: Vec<PathBuf> = ui.dropped_files().to_vec();
+        if let Some(first_supported) = dropped.iter().find(|p| DocFormat::is_supported_path(p)) {
+            self.load_document_from_path(first_supported.clone());
+        } else if !dropped.is_empty() {
+            self.pending_toast = Some(String::from(
+                "暂不支持该文件格式（支持 MD / TXT / SRT / VTT / DOCX / PDF）",
+            ));
+        }
 
         if let Some(txt) = self.pending_auto_copy.take() {
             ui.copy_text(&txt);
