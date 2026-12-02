@@ -52,7 +52,7 @@ impl HelioTray {
             .with_menu(Box::new(menu))
             .with_tooltip("Helio · 划词翻译 (⌥D 划词 / ⌥S 截图)")
             .with_icon(icon)
-            .with_icon_as_template(true)
+            .with_icon_as_template(false)
             .build()
             .ok()?;
 
