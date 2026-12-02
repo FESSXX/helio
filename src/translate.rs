@@ -420,7 +420,13 @@ fn build_chat_payload(
     let mut obj = serde_json::Map::new();
     obj.insert("model".into(), json!(model));
     obj.insert("messages".into(), messages);
-    obj.insert("temperature".into(), json!(temperature));
+    // Zhipu & several OpenAI-compatible proxies reject or misbehave on exact temperature=0.0
+    let safe_temp = if temperature <= 0.0 && !is_index_translate_endpoint(api_base, model) {
+        0.1_f32
+    } else {
+        temperature
+    };
+    obj.insert("temperature".into(), json!(safe_temp));
     obj.insert("max_tokens".into(), json!(max_tokens));
     obj.insert("stream".into(), json!(stream));
 
@@ -442,6 +448,129 @@ fn build_chat_payload(
     }
 
     Value::Object(obj)
+}
+
+/// Unified chat-completion collector for JSON / structured tasks (word gloss, dictionary card,
+/// OCR batch translation, connection probe):
+/// - Uses `stream: true` on non-Index-Translate endpoints (many OpenAI relays / token-plan gateways
+///   502 on long `stream: false` calls while streaming SSE cleanly!).
+/// - Handles BOTH SSE streams and plain JSON responses seamlessly.
+/// - Automatically retries once after 450ms on transient 502/503/504/429 gateway errors.
+async fn request_chat_text(
+    client: &Client,
+    api_base: &str,
+    api_key: &str,
+    model: &str,
+    prompt: &str,
+    max_tokens: u32,
+    label: &str,
+) -> Result<String, String> {
+    let prefer_stream = !is_index_translate_endpoint(api_base, model);
+    let url = endpoint_url(api_base);
+
+    for attempt in 0..2 {
+        let use_stream = if attempt == 0 { prefer_stream } else { true };
+        let payload = build_chat_payload(
+            api_base,
+            model,
+            json!([{"role": "user", "content": prompt}]),
+            0.0,
+            max_tokens,
+            use_stream,
+        );
+        let mut builder = client.post(&url).json(&payload);
+        if !api_key.trim().is_empty() {
+            builder = builder.bearer_auth(api_key.trim());
+        }
+
+        let resp = match builder.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    continue;
+                }
+                return Err(format!("{label}请求失败: {e}"));
+            }
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            let retryable = matches!(status.as_u16(), 429 | 502 | 503 | 504);
+            let body = resp.text().await.unwrap_or_default();
+            if retryable && attempt == 0 {
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                continue;
+            }
+            let brief: String = body.trim().chars().take(120).collect();
+            return if brief.is_empty() {
+                Err(format!("{label} API 错误 ({status})"))
+            } else {
+                Err(format!("{label} API 错误 ({status}): {brief}"))
+            };
+        }
+
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if use_stream || content_type.contains("text/event-stream") {
+            let mut stream = resp.bytes_stream();
+            let mut parser = SseStreamParser::new();
+            let mut raw_acc = String::new();
+            let mut saw_sse_line = false;
+
+            while let Some(item) = stream.next().await {
+                let bytes = item.map_err(|e| format!("{label}读取流失败: {e}"))?;
+                let chunk = String::from_utf8_lossy(&bytes);
+                if chunk.contains("data:") {
+                    saw_sse_line = true;
+                }
+                if !saw_sse_line {
+                    raw_acc.push_str(&chunk);
+                }
+                if let Some(done_text) = parser.push_chunk(&chunk, &mut |_| {}) {
+                    return Ok(done_text);
+                }
+            }
+            if saw_sse_line {
+                match parser.finish(&mut |_| {}) {
+                    Ok(txt) => return Ok(txt),
+                    Err(e) => {
+                        if attempt == 0 {
+                            tokio::time::sleep(Duration::from_millis(450)).await;
+                            continue;
+                        }
+                        return Err(format!("{label}{e}"));
+                    }
+                }
+            }
+            // Some proxies ignore stream=true and return a regular JSON body directly
+            if let Ok(body) = serde_json::from_str::<Value>(&raw_acc) {
+                let content = body
+                    .pointer("/choices/0/message/content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                return Ok(strip_think(content));
+            }
+            return Err(format!("{label}响应解析失败"));
+        } else {
+            let body: Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("解析{label}响应失败: {e}"))?;
+            let content = body
+                .pointer("/choices/0/message/content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            return Ok(strip_think(content));
+        }
+    }
+
+    Err(format!("{label}请求重试后仍失败"))
 }
 
 /// Stream text translation over SSE from Index-Translate, Zhipu BigModel Flash, or any OpenAI-compatible API.
@@ -813,28 +942,16 @@ pub async fn test_api_connection(
     } else {
         "Index-Translate-2B"
     };
-    let payload = build_chat_payload(
+    let _ = request_chat_text(
+        &client,
         api_base,
+        api_key,
         model,
-        json!([{"role": "user", "content": "请将以下英语文本翻译为中文，直接输出翻译结果：Hello"}]),
-        0.0,
+        "请将以下英语文本翻译为中文，直接输出翻译结果：Hello",
         16,
-        false,
-    );
-    let mut builder = client.post(endpoint_url(api_base)).json(&payload);
-    if !api_key.trim().is_empty() {
-        builder = builder.bearer_auth(api_key.trim());
-    }
-    let resp = builder
-        .send()
-        .await
-        .map_err(|e| format!("连接失败: {e}"))?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        let brief: String = body.chars().take(120).collect();
-        return Err(format!("端点返回 HTTP {status} {brief}"));
-    }
+        "测试连接",
+    )
+    .await?;
     Ok(start.elapsed().as_millis())
 }
 
@@ -873,37 +990,8 @@ pub async fn fetch_word_gloss(
     } else {
         "Index-Translate-35B-A3B"
     };
-    let payload = build_chat_payload(
-        api_base,
-        model,
-        json!([{"role": "user", "content": prompt}]),
-        0.0,
-        2048,
-        false,
-    );
-
-    let mut builder = client.post(endpoint_url(api_base)).json(&payload);
-    if !api_key.trim().is_empty() {
-        builder = builder.bearer_auth(api_key.trim());
-    }
-
-    let resp = builder
-        .send()
-        .await
-        .map_err(|e| format!("逐词与短句解析请求失败: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("精读解析 API 错误 ({})", resp.status()));
-    }
-
-    let body: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("解析精读响应失败: {e}"))?;
-    let content = body
-        .pointer("/choices/0/message/content")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let stripped = strip_think(content);
+    let stripped =
+        request_chat_text(&client, api_base, api_key, model, &prompt, 2048, "精读解析").await?;
 
     // Primary: parse `{ "words": [...], "clauses": [...] }`
     let obj_slice = extract_json_slice(&stripped, '{', '}');
@@ -949,37 +1037,8 @@ pub async fn fetch_dict_card(
     } else {
         "Index-Translate-35B-A3B"
     };
-    let payload = build_chat_payload(
-        api_base,
-        model,
-        json!([{"role": "user", "content": prompt}]),
-        0.0,
-        512,
-        false,
-    );
-
-    let mut builder = client.post(endpoint_url(api_base)).json(&payload);
-    if !api_key.trim().is_empty() {
-        builder = builder.bearer_auth(api_key.trim());
-    }
-
-    let resp = builder
-        .send()
-        .await
-        .map_err(|e| format!("词典查询失败: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("词典 API 错误 ({})", resp.status()));
-    }
-
-    let body: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("解析词典响应失败: {e}"))?;
-    let content = body
-        .pointer("/choices/0/message/content")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let stripped = strip_think(content);
+    let stripped =
+        request_chat_text(&client, api_base, api_key, model, &prompt, 512, "词典查询").await?;
     let cleaned = extract_json_slice(&stripped, '{', '}');
 
     serde_json::from_str::<DictCard>(cleaned).map_err(|e| format!("词典 JSON 解析失败: {e}"))
@@ -1019,37 +1078,8 @@ async fn request_ocr_batch_once(
     model: &str,
     prompt: &str,
 ) -> Result<String, String> {
-    let payload = build_chat_payload(
-        api_base,
-        model,
-        json!([{"role": "user", "content": prompt}]),
-        0.0,
-        2048,
-        false,
-    );
-
-    let mut builder = client.post(endpoint_url(api_base)).json(&payload);
-    if !api_key.trim().is_empty() {
-        builder = builder.bearer_auth(api_key.trim());
-    }
-
-    let resp = builder
-        .send()
-        .await
-        .map_err(|e| format!("批量图译请求失败: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("批量图译 API 错误 ({})", resp.status()));
-    }
-
-    let body: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("解析批量图译响应失败: {e}"))?;
-    let content = body
-        .pointer("/choices/0/message/content")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let stripped = strip_think(content);
+    let stripped =
+        request_chat_text(client, api_base, api_key, model, prompt, 2048, "批量图译").await?;
     Ok(extract_json_slice(&stripped, '{', '}').to_string())
 }
 

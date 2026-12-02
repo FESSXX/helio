@@ -835,7 +835,10 @@ impl HelioApp {
         if self.config.auto_gloss {
             self.gloss_open = true;
         }
-        if self.gloss_open {
+        // On Bilibili public endpoint, gloss runs in parallel for lowest latency;
+        // on Zhipu free Flash / custom gateways (often 1-concurrency), defer gloss until
+        // translation finishes so two concurrent requests never collide into 429/502!
+        if self.gloss_open && self.config.translate_provider == TranslateProvider::BilibiliIndex {
             self.start_gloss();
         }
     }
@@ -1278,6 +1281,13 @@ impl HelioApp {
                     if self.config.auto_copy_result && viewing_text && !self.result.trim().is_empty()
                     {
                         self.pending_auto_copy = Some(self.result.clone());
+                    }
+                    // Deferred sequential gloss for Zhipu / Custom OpenAI providers (avoids 1-concurrency 429/502)
+                    if self.gloss_open
+                        && self.config.translate_provider != TranslateProvider::BilibiliIndex
+                        && self.dict_card.is_none()
+                    {
+                        self.start_gloss();
                     }
                 }
                 AsyncEvent::TextStreamError { req_id, message } if req_id == self.req_id => {
