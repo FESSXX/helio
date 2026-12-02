@@ -783,6 +783,16 @@ impl HelioApp {
     // =========================================================================
     // BORDERLESS LANGUAGE DROPDOWNS (Zero box-in-box!)
     // =========================================================================
+    fn effective_source_lang(&self) -> Option<LangCode> {
+        if self.source_lang != LangCode::Auto {
+            Some(self.source_lang)
+        } else if !self.source.trim().is_empty() {
+            Some(detect_language(&self.source))
+        } else {
+            None
+        }
+    }
+
     fn render_lang_source_btn(&mut self, ui: &mut Ui<'_>) {
         let label = if self.source_lang == LangCode::Auto {
             let det = detect_language(&self.source).short_label();
@@ -810,7 +820,23 @@ impl HelioApp {
                     format!("   {name}")
                 };
                 if ui.menu_item(item_label).clicked() {
+                    let prev_source = self.source_lang;
                     self.source_lang = code;
+                    // If user explicitly picks a source language matching target, smartly swap target
+                    // with clear feedback instead of silently reverting.
+                    if code != LangCode::Auto && code == self.target_lang {
+                        self.target_lang = if prev_source != LangCode::Auto && prev_source != code {
+                            prev_source
+                        } else if code == LangCode::Zh {
+                            LangCode::En
+                        } else {
+                            LangCode::Zh
+                        };
+                        self.pending_toast = Some(format!(
+                            "目标语言已自动切换为 {}",
+                            self.target_lang.short_label()
+                        ));
+                    }
                     if !self.source.trim().is_empty() {
                         self.start_translation();
                     }
@@ -820,6 +846,7 @@ impl HelioApp {
     }
 
     fn render_lang_target_btn(&mut self, ui: &mut Ui<'_>) {
+        let cur_src = self.effective_source_lang();
         let trigger = ui
             .button(self.target_lang.short_label())
             .icon_end(IconName::ChevronDown)
@@ -828,12 +855,15 @@ impl HelioApp {
             .response();
         ui.dropdown_menu(&trigger).children(|ui| {
             for (code, name) in LangCode::TARGET_OPTIONS {
+                let same_as_source = cur_src == Some(code) && self.target_lang != code;
                 let item_label = if self.target_lang == code {
                     format!("✓ {name}")
+                } else if same_as_source {
+                    format!("   {name}（当前源语）")
                 } else {
                     format!("   {name}")
                 };
-                if ui.menu_item(item_label).clicked() {
+                if ui.menu_item(item_label).disabled(same_as_source).clicked() {
                     self.target_lang = code;
                     if !self.source.trim().is_empty() {
                         self.start_translation();
