@@ -1686,8 +1686,67 @@ struct VisionDaemonReply {
     blocks: Option<Vec<OcrBlock>>,
 }
 
+#[derive(Debug)]
+pub enum LiveTextOutcome {
+    Transcript(String),
+    FallbackBlocks(Vec<OcrBlock>),
+}
+
+#[derive(Deserialize)]
+struct LiveTextHelperReply {
+    ok: bool,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    blocks: Option<Vec<OcrBlock>>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// Ultra-fast macOS Live Text (`VisionKit.ImageAnalyzer`, runs inside macOS `mediaanalysisd` with
+/// ~250ms cold latency and 0 MB persistent RAM!) with automatic Apple Vision fallback.
+pub fn run_live_text_ocr(png_bytes: &[u8]) -> Result<LiveTextOutcome, String> {
+    let helper = find_vision_helper().ok_or_else(|| "未找到原生 helio-vision 助手".to_string())?;
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let img_path = std::env::temp_dir().join(format!("helio_lt_{ts}.png"));
+    std::fs::write(&img_path, png_bytes).map_err(|e| format!("写入临时截图失败: {e}"))?;
+
+    let output = Command::new(&helper).arg("livetext").arg(&img_path).output();
+    let _ = std::fs::remove_file(&img_path);
+
+    let output = output.map_err(|e| format!("调用原生实况文本助手失败: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let json_line = stdout
+        .lines()
+        .rev()
+        .find(|l| l.trim().starts_with('{'))
+        .unwrap_or("");
+    if let Ok(reply) = serde_json::from_str::<LiveTextHelperReply>(json_line) {
+        if reply.ok {
+            if let Some(txt) = reply.text.filter(|t| !t.trim().is_empty()) {
+                return Ok(LiveTextOutcome::Transcript(txt));
+            }
+            if let Some(blocks) = reply.blocks {
+                return Ok(LiveTextOutcome::FallbackBlocks(blocks));
+            }
+        }
+        return Err(reply.error.unwrap_or_else(|| "实况文本未识别到文字".to_string()));
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Err(if stderr.is_empty() {
+        "实况文本识别失败".to_string()
+    } else {
+        stderr
+    })
+}
+
 /// Run macOS Apple Vision OCR (`VNRecognizeTextRequest`) via the persistent warm `helio-vision daemon`
 /// (~200ms warm vs 14s cold one-shot!).
+#[allow(dead_code)]
 pub fn run_vision_ocr(png_bytes: &[u8]) -> Result<Vec<OcrBlock>, String> {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)

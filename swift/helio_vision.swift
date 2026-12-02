@@ -3,6 +3,7 @@ import CoreGraphics
 import Foundation
 import PDFKit
 import Vision
+import VisionKit
 
 struct OcrBlock: Codable {
     let text: String
@@ -1262,9 +1263,79 @@ func runExtractPDF(pdfPath: String) {
     }
 }
 
+struct LiveTextReply: Codable {
+    let ok: Bool
+    let engine: String
+    let text: String?
+    let blocks: [OcrBlock]?
+    let error: String?
+}
+
+func emitLiveTextReply(_ reply: LiveTextReply, code: Int32) -> Never {
+    let encoder = JSONEncoder()
+    if let data = try? encoder.encode(reply), let out = String(data: data, encoding: .utf8) {
+        print(out)
+    }
+    fflush(stdout)
+    exit(code)
+}
+
+func runLiveText(imagePath: String) {
+    guard let rawImage = loadCGImage(path: imagePath) else {
+        emitLiveTextReply(
+            LiveTextReply(ok: false, engine: "livetext", text: nil, blocks: nil, error: "Failed to load image: \(imagePath)"),
+            code: 1
+        )
+    }
+    let cgImage = upscaleSmallImageForOCR(rawImage)
+
+    if #available(macOS 13.0, *), ImageAnalyzer.isSupported {
+        // Hard 6-second timeout guard so a stalled mediaanalysisd never hangs Helio.
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 6.0) {
+            switch performOCR(imagePath: imagePath) {
+            case .success(let blocks):
+                emitLiveTextReply(LiveTextReply(ok: true, engine: "vision", text: nil, blocks: blocks, error: nil), code: 0)
+            case .failure(let err):
+                emitLiveTextReply(LiveTextReply(ok: false, engine: "vision", text: nil, blocks: nil, error: err.message), code: 1)
+            }
+        }
+
+        Task { @MainActor in
+            let analyzer = ImageAnalyzer()
+            let config = ImageAnalyzer.Configuration([.text])
+            if let analysis = try? await analyzer.analyze(cgImage, orientation: .up, configuration: config) {
+                let transcript = analysis.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !transcript.isEmpty {
+                    emitLiveTextReply(
+                        LiveTextReply(ok: true, engine: "livetext", text: transcript, blocks: nil, error: nil),
+                        code: 0
+                    )
+                }
+            }
+            // Empty or failed Live Text -> seamless fallback to Apple Vision VNRecognizeTextRequest
+            switch performOCR(imagePath: imagePath) {
+            case .success(let blocks):
+                emitLiveTextReply(LiveTextReply(ok: true, engine: "vision", text: nil, blocks: blocks, error: nil), code: 0)
+            case .failure(let err):
+                emitLiveTextReply(LiveTextReply(ok: false, engine: "vision", text: nil, blocks: nil, error: err.message), code: 1)
+            }
+        }
+        RunLoop.main.run()
+    } else {
+        switch performOCR(imagePath: imagePath) {
+        case .success(let blocks):
+            emitLiveTextReply(LiveTextReply(ok: true, engine: "vision", text: nil, blocks: blocks, error: nil), code: 0)
+        case .failure(let err):
+            emitLiveTextReply(LiveTextReply(ok: false, engine: "vision", text: nil, blocks: nil, error: err.message), code: 1)
+        }
+    }
+}
+
 let args = CommandLine.arguments
 if args.count >= 3 && args[1] == "ocr" {
     runOCR(imagePath: args[2])
+} else if args.count >= 3 && args[1] == "livetext" {
+    runLiveText(imagePath: args[2])
 } else if args.count >= 5 && args[1] == "render" {
     runRender(imagePath: args[2], overlaysPath: args[3], outPath: args[4])
 } else if args.count >= 3 && args[1] == "capture" {
@@ -1274,6 +1345,6 @@ if args.count >= 3 && args[1] == "ocr" {
 } else if args.count >= 2 && args[1] == "daemon" {
     runDaemon()
 } else {
-    fputs("Usage:\n  helio-vision ocr <image.png>\n  helio-vision render <image.png> <overlays.json> <out.png>\n  helio-vision capture <out.png>\n  helio-vision pdf <doc.pdf>\n  helio-vision daemon\n", stderr)
+    fputs("Usage:\n  helio-vision livetext <image.png>\n  helio-vision ocr <image.png>\n  helio-vision render <image.png> <overlays.json> <out.png>\n  helio-vision capture <out.png>\n  helio-vision pdf <doc.pdf>\n  helio-vision daemon\n", stderr)
     exit(2)
 }

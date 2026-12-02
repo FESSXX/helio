@@ -12,7 +12,7 @@ use crate::macos::OcrBlock;
 pub fn system_ocr_label() -> &'static str {
     #[cfg(target_os = "macos")]
     {
-        "Apple Vision OCR（macOS 原生）"
+        "macOS 实况文本 Live Text"
     }
     #[cfg(target_os = "windows")]
     {
@@ -26,10 +26,9 @@ pub fn system_ocr_label() -> &'static str {
 
 /// Output of a native offline OCR pass.
 pub enum NativeOcrOutcome {
-    /// Positioned blocks supporting exact in-place text replacement overlay (macOS Apple Vision).
+    /// Positioned blocks from Apple Vision fallback.
     PositionedBlocks(Vec<OcrBlock>),
-    /// Plain recognized text lines (Windows WinRT OCR / Linux Tesseract) to be translated normally.
-    #[allow(dead_code)]
+    /// Plain recognized transcript (macOS VisionKit Live Text / Windows WinRT OCR / Linux Tesseract).
     PlainText(String),
 }
 
@@ -37,8 +36,12 @@ pub enum NativeOcrOutcome {
 pub fn run_system_native_ocr(png_bytes: &[u8]) -> Result<NativeOcrOutcome, String> {
     #[cfg(target_os = "macos")]
     {
-        let blocks = crate::macos::run_vision_ocr(png_bytes)?;
-        Ok(NativeOcrOutcome::PositionedBlocks(blocks))
+        match crate::macos::run_live_text_ocr(png_bytes)? {
+            crate::macos::LiveTextOutcome::Transcript(text) => Ok(NativeOcrOutcome::PlainText(text)),
+            crate::macos::LiveTextOutcome::FallbackBlocks(blocks) => {
+                Ok(NativeOcrOutcome::PositionedBlocks(blocks))
+            }
+        }
     }
 
     #[cfg(target_os = "windows")]
