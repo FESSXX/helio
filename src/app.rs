@@ -86,6 +86,8 @@ enum ScreenshotViewMode {
 /// Events pushed from Tokio background tasks, global hotkeys, or Menu Bar tray into the UI thread.
 pub enum AsyncEvent {
     HotkeyGrabbedText(String),
+    SelectionBadgeNeedsPermission,
+    SelectionBadgeEmpty,
     TrayShowEditorial,
     TrayShowCompact,
     TrayOpenHistory,
@@ -625,6 +627,20 @@ impl HelioApp {
                         self.enter_editorial();
                     }
                     self.start_translation();
+                }
+                AsyncEvent::SelectionBadgeNeedsPermission => {
+                    self.refresh_permissions();
+                    self.enter_editorial();
+                    self.rail_page = RailPage::Settings;
+                    self.settings_tab = SettingsTab::Permissions;
+                    self.pending_toast = Some(String::from(
+                        "请先在「系统设置 → 辅助功能」中移除旧项并重新勾选 /Applications/Helio.app",
+                    ));
+                }
+                AsyncEvent::SelectionBadgeEmpty => {
+                    self.pending_toast = Some(String::from(
+                        "未能读取到选中文字（可先按 ⌘C 复制或直接按 ⌥D 翻译）",
+                    ));
                 }
                 AsyncEvent::TrayShowEditorial => {
                     self.enter_editorial();

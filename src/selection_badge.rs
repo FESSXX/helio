@@ -298,13 +298,16 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
             thread::spawn(move || {
                 // 1. Use AX text already captured at mouse-up (0ms)
                 // 2. Retry AXSelectedText once more (in case browser AX finished hydrating)
-                // 3. Fall back to instant native CGEvent Cmd+C with clipboard backup/restore
+                // 3. Fall back to instant native CGEvent Cmd+C after mouse-up settles (70ms)
                 let text = cached
                     .or_else(|| match read_ax_selected_text() {
                         AxSelection::Text { text, .. } => Some(text),
                         _ => None,
                     })
-                    .or_else(crate::macos::grab_selected_text);
+                    .or_else(|| {
+                        thread::sleep(Duration::from_millis(70));
+                        crate::macos::grab_selected_text()
+                    });
 
                 if let Some(t) = text {
                     let cfg = crate::config::AppConfig::load();
@@ -314,6 +317,13 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
                         crate::macos::show_and_activate_window_async();
                     }
                     bridge.push(crate::app::AsyncEvent::HotkeyGrabbedText(t));
+                } else if !crate::macos::is_accessibility_granted() {
+                    let _ = crate::macos::prompt_accessibility_permission();
+                    crate::macos::show_and_activate_window_async();
+                    bridge.push(crate::app::AsyncEvent::SelectionBadgeNeedsPermission);
+                } else {
+                    crate::macos::show_and_activate_window_async();
+                    bridge.push(crate::app::AsyncEvent::SelectionBadgeEmpty);
                 }
             });
         }
