@@ -37,103 +37,32 @@ pub fn apply_unified_titlebar() {
 #[cfg(not(target_os = "macos"))]
 pub fn apply_unified_titlebar() {}
 
-/// Apply REAL hardware-accelerated macOS behind-window frosted blur (`NSVisualEffectView`)
-/// underneath CPUI's `CALayer` so the desktop & background windows blur smoothly through Helio in real time!
+/// Restore crisp 100% opaque window presentation so CPUI text & buttons stay razor-sharp.
 #[cfg(target_os = "macos")]
-pub fn apply_native_liquid_glass(enabled: bool, dark: bool) {
-    use objc2::{MainThreadMarker, MainThreadOnly};
+pub fn apply_native_liquid_glass(_enabled: bool, _dark: bool) {
+    use objc2::MainThreadMarker;
     use objc2_app_kit::{
-        NSAppearance, NSAppearanceCustomization, NSAppearanceNameVibrantDark,
-        NSAppearanceNameVibrantLight, NSApplication, NSAutoresizingMaskOptions, NSColor,
-        NSUserInterfaceItemIdentification, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-        NSVisualEffectState, NSVisualEffectView, NSWindowOrderingMode,
+        NSAppearanceCustomization, NSApplication, NSUserInterfaceItemIdentification,
     };
-    use objc2_foundation::NSString;
 
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
     let app = NSApplication::sharedApplication(mtm);
-    let glass_id = NSString::from_str("helio.liquid-glass");
-
     for win in app.windows().iter() {
-        let Some(content_view) = win.contentView() else {
-            continue;
-        };
-        let Some(superview) = (unsafe { content_view.superview() }) else {
-            continue;
-        };
-
-        // Find any previously inserted Helio glass view inside the window's theme frame.
-        let existing = superview.subviews().iter().find(|sub| {
-            sub.identifier()
-                .map(|id| id.to_string() == "helio.liquid-glass")
-                .unwrap_or(false)
-        });
-
-        if enabled {
-            win.setOpaque(false);
-            win.setBackgroundColor(Some(&NSColor::clearColor()));
-
-            // Match macOS vibrancy appearance to Helio's active theme (light vs Midnight dark).
-            let app_name = unsafe {
-                if dark {
-                    NSAppearanceNameVibrantDark
-                } else {
-                    NSAppearanceNameVibrantLight
-                }
-            };
-            if let Some(appearance) = NSAppearance::appearanceNamed(app_name) {
-                win.setAppearance(Some(&appearance));
-            }
-
-            let material = if dark {
-                NSVisualEffectMaterial::HUDWindow
-            } else {
-                NSVisualEffectMaterial::Popover
-            };
-
-            if let Some(view) = existing {
-                view.setHidden(false);
-                if let Ok(vev) = view.downcast::<NSVisualEffectView>() {
-                    vev.setMaterial(material);
-                    vev.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
-                    vev.setState(NSVisualEffectState::Active);
-                }
-            } else {
-                let frame = content_view.frame();
-                let vev = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), frame);
-                vev.setIdentifier(Some(&glass_id));
-                vev.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
-                vev.setMaterial(material);
-                vev.setState(NSVisualEffectState::Active);
-                vev.setAutoresizingMask(
-                    NSAutoresizingMaskOptions::ViewWidthSizable
-                        | NSAutoresizingMaskOptions::ViewHeightSizable,
-                );
-                superview.addSubview_positioned_relativeTo(
-                    &vev,
-                    NSWindowOrderingMode::Below,
-                    Some(&content_view),
-                );
-            }
-
-            // Let CPUI's IOSurface CALayer composite cleanly over the live hardware blur (no double-alpha washout)
-            let opacity: f32 = if dark { 0.84 } else { 0.82 };
-            if let Some(root_layer) = content_view.layer() {
-                root_layer.setOpaque(false);
-                if let Some(sublayers) = unsafe { root_layer.sublayers() } {
-                    for sub in sublayers.iter() {
-                        sub.setOpaque(false);
-                        sub.setOpacity(opacity);
+        win.setOpaque(true);
+        win.setAppearance(None);
+        if let Some(content_view) = win.contentView() {
+            if let Some(superview) = unsafe { content_view.superview() } {
+                for sub in superview.subviews().iter() {
+                    if sub
+                        .identifier()
+                        .map(|id| id.to_string() == "helio.liquid-glass")
+                        .unwrap_or(false)
+                    {
+                        sub.setHidden(true);
                     }
                 }
-            }
-        } else {
-            win.setOpaque(true);
-            win.setAppearance(None);
-            if let Some(view) = existing {
-                view.setHidden(true);
             }
             if let Some(root_layer) = content_view.layer() {
                 root_layer.setOpaque(true);

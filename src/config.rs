@@ -32,7 +32,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             palette: PaletteId::Sky,
-            liquid_glass: true,
+            liquid_glass: false,
             font_size: 14.0,
             density: Density::Standard,
             display_mode: DisplayMode::Editorial,

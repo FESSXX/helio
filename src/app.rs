@@ -2089,14 +2089,10 @@ impl HelioApp {
                             if ui
                                 .switch(
                                     &mut self.config.liquid_glass,
-                                    "macOS 原生模糊液态玻璃（窗后实时高斯毛玻璃 + 磨砂浮岛）",
+                                    "浮岛高光描边（更柔和的大圆角玻璃卡片质感）",
                                 )
                                 .changed()
                             {
-                                macos::apply_native_liquid_glass(
-                                    self.config.liquid_glass,
-                                    self.palette.appearance() == Appearance::Dark,
-                                );
                                 config_dirty = true;
                             }
                         });
