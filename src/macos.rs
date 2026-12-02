@@ -1298,6 +1298,58 @@ pub fn read_clipboard_text() -> Option<String> {
     }
 }
 
+#[derive(Debug)]
+pub enum ClipboardContent {
+    Text(String),
+    ImagePng(Vec<u8>),
+}
+
+/// Smartly read either an image (PNG/TIFF screenshot) or plain text from the system clipboard:
+/// - Real PNG images (or image-only TIFF without text) -> `ImagePng` (for instant OCR)
+/// - Rich/plain text -> `Text` (avoids misclassifying Word/RTF text that carries a TIFF preview)
+pub fn read_clipboard_smart() -> Option<ClipboardContent> {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::NSPasteboard;
+        let pb = NSPasteboard::generalPasteboard();
+        let mut has_png = false;
+        let mut has_tiff = false;
+        let mut has_text = false;
+        if let Some(types) = pb.types() {
+            for ty in types.iter() {
+                let s = ty.to_string();
+                if s == "public.png" {
+                    has_png = true;
+                } else if s == "public.tiff" {
+                    has_tiff = true;
+                } else if s == "public.utf8-plain-text" || s == "NSStringPboardType" {
+                    has_text = true;
+                }
+            }
+        }
+        if has_png || (has_tiff && !has_text) {
+            if let Ok(png) = read_clipboard_png() {
+                return Some(ClipboardContent::ImagePng(png));
+            }
+        }
+        if let Some(txt) = read_clipboard_text() {
+            return Some(ClipboardContent::Text(txt));
+        }
+        if let Ok(png) = read_clipboard_png() {
+            return Some(ClipboardContent::ImagePng(png));
+        }
+        None
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Ok(png) = read_clipboard_png() {
+            return Some(ClipboardContent::ImagePng(png));
+        }
+        read_clipboard_text().map(ClipboardContent::Text)
+    }
+}
+
 /// Read an image currently stored on the system clipboard and encode it to PNG bytes for Vision OCR.
 pub fn read_clipboard_png() -> Result<Vec<u8>, String> {
     let mut clipboard =

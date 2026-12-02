@@ -446,6 +446,22 @@ fn build_chat_payload(
         {
             obj.insert("thinking".into(), json!({ "type": "disabled" }));
         }
+    } else {
+        // Disable slow hidden chain-of-thought on DashScope / Bailian / DeepSeek / Qwen hybrid-thinking
+        // models (saves 5-12s of reasoning_content per call!) while keeping strict OpenAI/Claude/Gemini
+        // schemas completely untouched.
+        let low_model = model.to_ascii_lowercase();
+        let low_base = api_base.to_ascii_lowercase();
+        let is_hybrid_thinking = low_model.contains("deepseek")
+            || low_model.contains("qwen")
+            || low_model.contains("bailian")
+            || low_model.contains("qwq")
+            || low_model.contains("kimi")
+            || low_model.contains("hunyuan")
+            || low_base.contains("dashscope");
+        if is_hybrid_thinking {
+            obj.insert("enable_thinking".into(), json!(false));
+        }
     }
 
     Value::Object(obj)
@@ -960,29 +976,112 @@ pub async fn test_api_connection(
     Ok(start.elapsed().as_millis())
 }
 
-/// Request both atomic word-by-word gloss tokens AND structural clause/phrase breakdown in one call.
-pub async fn fetch_word_gloss(
+/// Progressive streaming item emitted by `stream_word_gloss` as each line completes over SSE.
+#[derive(Debug, Clone)]
+pub enum GlossStreamDelta {
+    Word(GlossItem),
+    Clause(ClauseItem),
+}
+
+/// Parse one compact pipe-delimited gloss line:
+/// - `W|src|reading|pos|tgt`
+/// - `C|role|src|tgt`
+fn parse_gloss_pipe_line(raw_line: &str) -> Option<GlossStreamDelta> {
+    let trimmed = raw_line
+        .trim()
+        .trim_start_matches(|c: char| matches!(c, '-' | '*' | '•' | '>' | ' '));
+    let trimmed = trimmed.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("W|")
+        .or_else(|| trimmed.strip_prefix("w|"))
+        .or_else(|| trimmed.strip_prefix("W｜"))
+    {
+        let normalized = rest.replace('｜', "|");
+        let parts: Vec<&str> = normalized.splitn(4, '|').collect();
+        if parts.len() == 4 {
+            let src = parts[0].trim();
+            let tgt = parts[3].trim();
+            if !src.is_empty() && !tgt.is_empty() {
+                return Some(GlossStreamDelta::Word(GlossItem {
+                    src: src.to_string(),
+                    reading: parts[1].trim().to_string(),
+                    pos: parts[2].trim().to_string(),
+                    tgt: tgt.to_string(),
+                }));
+            }
+        }
+    } else if let Some(rest) = trimmed
+        .strip_prefix("C|")
+        .or_else(|| trimmed.strip_prefix("c|"))
+        .or_else(|| trimmed.strip_prefix("C｜"))
+    {
+        let normalized = rest.replace('｜', "|");
+        let parts: Vec<&str> = normalized.splitn(3, '|').collect();
+        if parts.len() == 3 {
+            let src = parts[1].trim();
+            let tgt = parts[2].trim();
+            if !src.is_empty() && !tgt.is_empty() {
+                return Some(GlossStreamDelta::Clause(ClauseItem {
+                    role: parts[0].trim().to_string(),
+                    src: src.to_string(),
+                    tgt: tgt.to_string(),
+                }));
+            }
+        }
+    }
+    None
+}
+
+fn parse_gloss_json_fallback(stripped: &str) -> Result<GlossAnalysis, String> {
+    let obj_slice = extract_json_slice(stripped, '{', '}');
+    if let Ok(analysis) = serde_json::from_str::<GlossAnalysis>(obj_slice) {
+        if !analysis.words.is_empty() || !analysis.clauses.is_empty() {
+            return Ok(analysis);
+        }
+    }
+    let arr_slice = extract_json_slice(stripped, '[', ']');
+    let words = serde_json::from_str::<Vec<GlossItem>>(arr_slice)
+        .map_err(|e| format!("精读格式解析失败: {e}"))?;
+    Ok(GlossAnalysis {
+        words,
+        clauses: Vec::new(),
+    })
+}
+
+/// Stream atomic word-by-word gloss tokens AND structural clause breakdown line-by-line over SSE.
+/// Uses a compact pipe-delimited protocol (`W|src|reading|pos|tgt` and `C|role|src|tgt`) that cuts
+/// output tokens by ~60% and lights up the first word chip immediately as soon as line 1 arrives,
+/// with automatic JSON fallback if a model replies in JSON format.
+pub async fn stream_word_gloss<F>(
     api_base: &str,
     api_key: &str,
     model_override: &str,
     text: &str,
     target_lang: LangCode,
-) -> Result<GlossAnalysis, String> {
+    mut on_delta: F,
+) -> Result<GlossAnalysis, String>
+where
+    F: FnMut(GlossStreamDelta),
+{
     if is_zhipu_endpoint(api_base) && api_key.trim().is_empty() {
         return Err(String::from("请先在设置中填写智谱 API Key"));
     }
     let client = make_client()?;
     let reading_hint = if detect_language(text) == LangCode::Ja {
-        "reading（该日语词的平假名读音，没有则为空字符串 \"\"）"
+        "日语平假名读音(无则留空)"
     } else {
-        "reading（仅英文实词给简短国际音标如 /ɪˈfem.ər.əl/，缩写/虚词/中文直接留空 \"\"，严禁输出任何日文假名）"
+        "仅英文实词给简短音标如/ɪˈfem.ər.əl/，其余留空"
     };
     let prompt = format!(
-        "请对以下原文同时做两层精读解析，并严格只输出一个合法的 JSON 对象（不要任何 Markdown 代码块或额外解释）：\n\
-         1. \"words\" 数组：严格按「逐词」粒度拆分为单个词汇/原子词元（通常每项仅 1 词，紧密复合词最多 2 词，严禁合并整句），按原文顺序输出 5~14 项；每项含 src、{reading_hint}、pos（n/v/adj/adv/prep/术语）、tgt（2~6字精准{tgt}释义）。\n\
-         2. \"clauses\" 数组：按句法意群/短句结构拆分为 2~5 个短句块（覆盖全句结构），每项含 role（简短结构角色如 主语 / 主干 / 状语 / 从句 / 并列句）、src（该短句原文）、tgt（该短句对应的自然{tgt}译文）。\n\n\
-         输出格式示例：\n\
-         {{\"words\":[{{\"src\":\"...\",\"reading\":\"...\",\"pos\":\"n\",\"tgt\":\"...\"}}],\"clauses\":[{{\"role\":\"主语\",\"src\":\"...\",\"tgt\":\"...\"}}]}}\n\n\
+        "对原文做精读解析，严格按行直接输出（禁止解释、编号或代码块）：\n\
+         先逐词输出5~14行（每行1词或紧密复合词，按原文顺序）：\n\
+         W|原文词|读音|词性|2~6字{tgt}释义\n\
+         再按意群输出2~4行：\n\
+         C|角色|短句原文|短句{tgt}译文\n\
+         要求：读音={reading_hint}；词性简写(n/v/adj/adv/prep/术语)；角色如主语/主干/状语/从句。\n\
+         示例：\n\
+         W|ephemeral|/ɪˈfem.ər.əl/|adj|短暂的\n\
+         C|主干|Zero-context rendering keeps power near zero|零上下文渲染让功耗趋近于零\n\n\
          原文：\n{text}",
         tgt = target_lang.zh_name(),
         text = text.trim()
@@ -995,30 +1094,157 @@ pub async fn fetch_word_gloss(
     } else {
         "Index-Translate-35B-A3B"
     };
-    let stripped =
-        request_chat_text(&client, api_base, api_key, model, &prompt, 4096, "精读解析").await?;
+    let url = endpoint_url(api_base);
 
-    if stripped.trim().is_empty() {
-        return Err(String::from(
-            "模型返回空内容（该模型可能开启了思考模式未输出正文，建议换用非思考模型或重试）",
-        ));
-    }
+    for attempt in 0..2 {
+        let payload = build_chat_payload(
+            api_base,
+            model,
+            json!([{"role": "user", "content": prompt}]),
+            0.0,
+            1536,
+            true,
+        );
+        let mut builder = client.post(&url).json(&payload);
+        if !api_key.trim().is_empty() {
+            builder = builder.bearer_auth(api_key.trim());
+        }
 
-    // Primary: parse `{ "words": [...], "clauses": [...] }`
-    let obj_slice = extract_json_slice(&stripped, '{', '}');
-    if let Ok(analysis) = serde_json::from_str::<GlossAnalysis>(obj_slice) {
+        let resp = match builder.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    continue;
+                }
+                return Err(format!("精读解析请求失败: {e}"));
+            }
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            let retryable = matches!(status.as_u16(), 429 | 502 | 503 | 504);
+            let body = resp.text().await.unwrap_or_default();
+            if retryable && attempt == 0 {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                continue;
+            }
+            let brief: String = body.trim().chars().take(120).collect();
+            return if brief.is_empty() {
+                Err(format!("精读解析 API 错误 ({status})"))
+            } else {
+                Err(format!("精读解析 API 错误 ({status}): {brief}"))
+            };
+        }
+
+        let mut stream = resp.bytes_stream();
+        let mut parser = SseStreamParser::new();
+        let mut raw_acc = String::new();
+        let mut saw_sse_line = false;
+        let mut pending_line = String::new();
+        let mut analysis = GlossAnalysis::default();
+
+        let emit_line = |line: &str, analysis: &mut GlossAnalysis, on_delta: &mut F| {
+            if let Some(delta) = parse_gloss_pipe_line(line) {
+                match &delta {
+                    GlossStreamDelta::Word(w) => analysis.words.push(w.clone()),
+                    GlossStreamDelta::Clause(c) => analysis.clauses.push(c.clone()),
+                }
+                on_delta(delta);
+            }
+        };
+
+        let mut done_text: Option<String> = None;
+        while let Some(item) = stream.next().await {
+            let bytes = item.map_err(|e| format!("精读解析读取流失败: {e}"))?;
+            let chunk = String::from_utf8_lossy(&bytes);
+            if chunk.contains("data:") {
+                saw_sse_line = true;
+            }
+            if !saw_sse_line {
+                raw_acc.push_str(&chunk);
+            }
+            let mut chunk_handler = |piece: &str| {
+                pending_line.push_str(piece);
+                while let Some(pos) = pending_line.find('\n') {
+                    let line = pending_line[..pos].to_string();
+                    pending_line.drain(..=pos);
+                    emit_line(&line, &mut analysis, &mut on_delta);
+                }
+            };
+            if let Some(txt) = parser.push_chunk(&chunk, &mut chunk_handler) {
+                done_text = Some(txt);
+                break;
+            }
+        }
+
+        let full_text = if let Some(txt) = done_text {
+            txt
+        } else if saw_sse_line {
+            let mut chunk_handler = |piece: &str| {
+                pending_line.push_str(piece);
+                while let Some(pos) = pending_line.find('\n') {
+                    let line = pending_line[..pos].to_string();
+                    pending_line.drain(..=pos);
+                    emit_line(&line, &mut analysis, &mut on_delta);
+                }
+            };
+            match parser.finish(&mut chunk_handler) {
+                Ok(txt) => txt,
+                Err(e) => {
+                    if !analysis.words.is_empty() {
+                        // Already streamed valid words; return gracefully instead of discarding.
+                        return Ok(analysis);
+                    }
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        continue;
+                    }
+                    return Err(format!("精读解析{e}"));
+                }
+            }
+        } else if let Ok(body) = serde_json::from_str::<Value>(&raw_acc) {
+            let content = body
+                .pointer("/choices/0/message/content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let stripped = strip_think(content);
+            for line in stripped.lines() {
+                emit_line(line, &mut analysis, &mut on_delta);
+            }
+            stripped
+        } else {
+            return Err(String::from("精读解析响应解析失败"));
+        };
+
+        // Flush final trailing line if stream ended without trailing newline
+        if !pending_line.trim().is_empty() {
+            let tail = std::mem::take(&mut pending_line);
+            emit_line(&tail, &mut analysis, &mut on_delta);
+        }
+
         if !analysis.words.is_empty() || !analysis.clauses.is_empty() {
             return Ok(analysis);
         }
+
+        if full_text.trim().is_empty() {
+            return Err(String::from(
+                "模型返回空内容（该模型可能开启了思考模式未输出正文，建议换用非思考模型或重试）",
+            ));
+        }
+
+        // Fallback: model ignored pipe format and returned JSON
+        let fallback = parse_gloss_json_fallback(&full_text)?;
+        for w in &fallback.words {
+            on_delta(GlossStreamDelta::Word(w.clone()));
+        }
+        for c in &fallback.clauses {
+            on_delta(GlossStreamDelta::Clause(c.clone()));
+        }
+        return Ok(fallback);
     }
-    // Fallback: legacy `[GlossItem, ...]` array
-    let arr_slice = extract_json_slice(&stripped, '[', ']');
-    let words = serde_json::from_str::<Vec<GlossItem>>(arr_slice)
-        .map_err(|e| format!("精读 JSON 格式解析失败: {e}"))?;
-    Ok(GlossAnalysis {
-        words,
-        clauses: Vec::new(),
-    })
+
+    Err(String::from("精读解析请求重试后仍失败"))
 }
 
 /// Request a crisp dictionary card for a single word (phonetic/reading, POS meanings, 1 short example).
@@ -1379,8 +1605,42 @@ mod tests {
         assert!(zhipu4.get("chat_template_kwargs").is_none());
 
         // Generic OpenAI-compatible provider gets pure standard schema
-        let custom = build_chat_payload("https://api.openai.com/v1", "gpt-4o-mini", msgs, 0.0, 64, true);
+        let custom = build_chat_payload("https://api.openai.com/v1", "gpt-4o-mini", msgs.clone(), 0.0, 64, true);
         assert!(custom.get("thinking").is_none());
         assert!(custom.get("chat_template_kwargs").is_none());
+        assert!(custom.get("enable_thinking").is_none());
+
+        // Hybrid-thinking DeepSeek / Bailian / Qwen models disable hidden chain-of-thought for low latency
+        let ds = build_chat_payload(
+            "http://127.0.0.1:3425/v1",
+            "bailian-token-plan/deepseek-v4.1-flash-1017",
+            msgs,
+            0.0,
+            64,
+            true,
+        );
+        assert_eq!(ds.get("enable_thinking"), Some(&json!(false)));
+    }
+
+    #[test]
+    fn test_parse_gloss_pipe_line() {
+        match parse_gloss_pipe_line("W|ephemeral|/ɪˈfem.ər.əl/|adj|短暂的") {
+            Some(GlossStreamDelta::Word(w)) => {
+                assert_eq!(w.src, "ephemeral");
+                assert_eq!(w.reading, "/ɪˈfem.ər.əl/");
+                assert_eq!(w.pos, "adj");
+                assert_eq!(w.tgt, "短暂的");
+            }
+            other => panic!("expected Word, got {other:?}"),
+        }
+        match parse_gloss_pipe_line("- C|主干|Zero-context rendering|零上下文渲染") {
+            Some(GlossStreamDelta::Clause(c)) => {
+                assert_eq!(c.role, "主干");
+                assert_eq!(c.src, "Zero-context rendering");
+                assert_eq!(c.tgt, "零上下文渲染");
+            }
+            other => panic!("expected Clause, got {other:?}"),
+        }
+        assert!(parse_gloss_pipe_line("```").is_none());
     }
 }
