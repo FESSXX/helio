@@ -1082,6 +1082,7 @@ fn parse_ocr_json_strict(cleaned: &str, count: usize) -> Result<Vec<String>, Str
     Ok(out)
 }
 
+#[allow(dead_code)]
 async fn request_ocr_batch_once(
     client: &Client,
     api_base: &str,
@@ -1098,6 +1099,7 @@ async fn request_ocr_batch_once(
 /// Uses `model_override` directly when configured (e.g. Zhipu `glm-4.7-flash` or custom model);
 /// on Bilibili Index-Translate, tries fast `Index-Translate-2B` on small batches with strict
 /// key-completeness verification and automatically escalates to `Index-Translate-35B-A3B`.
+#[allow(dead_code)]
 pub async fn translate_ocr_blocks(
     api_base: &str,
     api_key: &str,

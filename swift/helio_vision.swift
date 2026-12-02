@@ -30,17 +30,44 @@ struct VisionErr: Error {
     init(_ message: String) { self.message = message }
 }
 
+func upscaleSmallImageForOCR(_ cgImage: CGImage) -> CGImage {
+    // Small 1x crops (e.g. small UI text / code snippets) gain significant Apple Vision accuracy
+    // when upscaled 2x with high-quality bicubic interpolation before recognition.
+    guard cgImage.width < 1000 && cgImage.height < 600 && cgImage.width > 0 && cgImage.height > 0 else {
+        return cgImage
+    }
+    let w = cgImage.width * 2
+    let h = cgImage.height * 2
+    let cs = CGColorSpaceCreateDeviceRGB()
+    guard let ctx = CGContext(
+        data: nil,
+        width: w,
+        height: h,
+        bitsPerComponent: 8,
+        bytesPerRow: w * 4,
+        space: cs,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else {
+        return cgImage
+    }
+    ctx.interpolationQuality = .high
+    ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+    return ctx.makeImage() ?? cgImage
+}
+
 func performOCR(imagePath: String) -> Result<[OcrBlock], VisionErr> {
-    guard let cgImage = loadCGImage(path: imagePath) else {
+    guard let rawImage = loadCGImage(path: imagePath) else {
         return .failure(VisionErr("Failed to load image: \(imagePath)"))
     }
 
+    let cgImage = upscaleSmallImageForOCR(rawImage)
     let imgW = Double(cgImage.width)
     let imgH = Double(cgImage.height)
 
     let request = VNRecognizeTextRequest()
     request.recognitionLevel = .accurate
     request.usesLanguageCorrection = true
+    request.minimumTextHeight = 0.0
     // Explicit high-frequency languages avoid macOS Vision loading 18+ language models (34s -> ~200ms warm!)
     request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR"]
 

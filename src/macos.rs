@@ -686,6 +686,7 @@ pub fn restore_windows_after_capture_cancel_async() {
 pub fn restore_windows_after_capture_cancel_async() {}
 
 /// Write PNG bytes directly to the system clipboard (for 1-click "复制译图").
+#[allow(dead_code)]
 #[cfg(target_os = "macos")]
 pub fn write_clipboard_png(png_bytes: &[u8]) -> Result<(), String> {
     use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG};
@@ -1437,6 +1438,7 @@ pub struct OcrBlock {
     pub h: f64,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RenderBlock {
     pub translated: String,
@@ -1626,6 +1628,7 @@ pub fn run_vision_ocr(png_bytes: &[u8]) -> Result<Vec<OcrBlock>, String> {
 }
 
 /// Render translated target text directly over the original screenshot text boxes via the warm daemon.
+#[allow(dead_code)]
 pub fn render_in_place_overlay(
     orig_png: &[u8],
     blocks: &[RenderBlock],
@@ -1672,6 +1675,7 @@ pub fn render_in_place_overlay(
 }
 
 /// Save PNG bytes to the user's Desktop as `Helio-Shot-<timestamp>.png`.
+#[allow(dead_code)]
 pub fn save_png_to_desktop(png_bytes: &[u8]) -> Result<String, String> {
     let home = std::env::var_os("HOME").ok_or_else(|| "找不到用户主目录".to_string())?;
     let ts = SystemTime::now()
