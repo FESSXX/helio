@@ -624,8 +624,15 @@ fn downscale_png_for_vision(png_bytes: &[u8], max_dim: u32) -> Vec<u8> {
         } else {
             enc.set_color(png::ColorType::Rgb);
             let mut rgb = Vec::with_capacity((dw * dh * 3) as usize);
+            // Composite premultiplied/straight alpha over white so fully transparent pixels
+            // never leak hidden underlying RGB data and transparent UI captures stay crisp.
             for c in dst.chunks_exact(4) {
-                rgb.extend_from_slice(&c[..3]);
+                let a = c[3] as u32;
+                let inv = 255 - a;
+                let r = ((c[0] as u32 * a + 255 * inv + 127) / 255) as u8;
+                let g = ((c[1] as u32 * a + 255 * inv + 127) / 255) as u8;
+                let b = ((c[2] as u32 * a + 255 * inv + 127) / 255) as u8;
+                rgb.extend_from_slice(&[r, g, b]);
             }
             let Ok(mut w) = enc.write_header() else {
                 return png_bytes.to_vec();
@@ -1146,5 +1153,27 @@ mod tests {
         let decoder = png::Decoder::new(std::io::Cursor::new(&scaled));
         let reader = decoder.read_info().unwrap();
         assert!(reader.info().width <= 800);
+
+        // Fully transparent GrayscaleAlpha pixels must composite cleanly to white (255),
+        // never leaking hidden gray values when downscaled to RGB.
+        let mut ga_pixels = Vec::with_capacity((w * h * 2) as usize);
+        for _ in 0..(w * h) {
+            ga_pixels.extend_from_slice(&[40u8, 0u8]);
+        }
+        let mut ga_orig = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut ga_orig, w, h);
+            enc.set_color(png::ColorType::GrayscaleAlpha);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&ga_pixels).unwrap();
+        }
+        let ga_scaled = downscale_png_for_vision(&ga_orig, 800);
+        let mut dec2 = png::Decoder::new(std::io::Cursor::new(&ga_scaled))
+            .read_info()
+            .unwrap();
+        let mut buf2 = vec![0u8; dec2.output_buffer_size().unwrap()];
+        let info2 = dec2.next_frame(&mut buf2).unwrap();
+        assert!(info2.width <= 800);
+        assert!(buf2[..info2.buffer_size()].iter().all(|&b| b == 255));
     }
 }

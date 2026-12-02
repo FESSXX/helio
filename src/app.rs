@@ -907,8 +907,6 @@ impl HelioApp {
         if let Some(handle) = self.shot.active_task.take() {
             handle.abort();
         }
-        // Invalidate any earlier in-flight region capture so an older ⌥S cannot overwrite a newer paste
-        let _ = next_screenshot_capture_gen();
         self.rail_page = RailPage::Screenshot;
         self.shot.req_id += 1;
         let req_id = self.shot.req_id;
@@ -2335,7 +2333,11 @@ impl HelioApp {
                     .clicked()
                 {
                     match macos::read_clipboard_png() {
-                        Ok(png_bytes) => self.start_image_translation(png_bytes),
+                        Ok(png_bytes) => {
+                            // Invalidate any earlier in-flight region capture so an older ⌥S cannot overwrite this paste.
+                            let _ = next_screenshot_capture_gen();
+                            self.start_image_translation(png_bytes);
+                        }
                         Err(msg) => self.pending_toast = Some(msg),
                     }
                 }

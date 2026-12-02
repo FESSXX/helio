@@ -965,6 +965,11 @@ pub fn grab_selected_text() -> Option<String> {
     {
         let before_count = pasteboard_change_count();
         let pb_snap = snapshot_pasteboard();
+        // If clipboard holds an oversized (>256 MiB / >512 MiB total) payload that we could not
+        // safely snapshot in full, NEVER risk overwriting it with synthetic Cmd+C!
+        if !pb_snap.complete {
+            return None;
+        }
 
         // Primary synthetic copy: instant native CoreGraphics Cmd+C (<2ms).
         post_cmd_c_cgevent();
