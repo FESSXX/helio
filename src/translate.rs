@@ -183,14 +183,20 @@ pub fn detect_language(text: &str) -> LangCode {
     }
 }
 
-/// Auto pick target language when user leaves source on Auto: Chinese -> English, others -> Chinese.
+/// Auto-flip target language ONLY when detected source equals current target (e.g. pasting Chinese
+/// while target is Chinese -> flips to English). Any other chosen target (Japanese, Korean, French...) is preserved!
 pub fn smart_target_for(text: &str, current_target: LangCode, source: LangCode) -> LangCode {
-    if source != LangCode::Auto {
+    if source != LangCode::Auto || text.trim().is_empty() {
         return current_target;
     }
-    match detect_language(text) {
-        LangCode::Zh => LangCode::En,
-        _ => LangCode::Zh,
+    let detected = detect_language(text);
+    if detected == current_target {
+        match detected {
+            LangCode::Zh => LangCode::En,
+            _ => LangCode::Zh,
+        }
+    } else {
+        current_target
     }
 }
 
@@ -782,6 +788,18 @@ mod tests {
         assert!(is_single_word("ephemeral"));
         assert!(is_single_word("散歩") == false || !is_single_word("Hello world"));
         assert!(!is_single_word("Zero-context CPU rendering"));
+        assert_eq!(
+            smart_target_for("Hello world", LangCode::Ja, LangCode::Auto),
+            LangCode::Ja
+        );
+        assert_eq!(
+            smart_target_for("Hello world", LangCode::En, LangCode::Auto),
+            LangCode::Zh
+        );
+        assert_eq!(
+            smart_target_for("你好世界", LangCode::Zh, LangCode::Auto),
+            LangCode::En
+        );
     }
 
     #[test]

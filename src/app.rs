@@ -800,14 +800,20 @@ impl HelioApp {
             .ghost()
             .small()
             .response();
+        // NOTE: Do NOT use `.checked()` on single-choice menu items — in CPUI `.checked()` keeps
+        // the dropdown open for multi-select toggles! Use a clean checkmark prefix so selection closes immediately.
         ui.dropdown_menu(&trigger).children(|ui| {
             for (code, name) in LangCode::SOURCE_OPTIONS {
-                if ui
-                    .menu_item(name)
-                    .checked(self.source_lang == code)
-                    .clicked()
-                {
+                let item_label = if self.source_lang == code {
+                    format!("✓ {name}")
+                } else {
+                    format!("   {name}")
+                };
+                if ui.menu_item(item_label).clicked() {
                     self.source_lang = code;
+                    if !self.source.trim().is_empty() {
+                        self.start_translation();
+                    }
                 }
             }
         });
@@ -822,11 +828,12 @@ impl HelioApp {
             .response();
         ui.dropdown_menu(&trigger).children(|ui| {
             for (code, name) in LangCode::TARGET_OPTIONS {
-                if ui
-                    .menu_item(name)
-                    .checked(self.target_lang == code)
-                    .clicked()
-                {
+                let item_label = if self.target_lang == code {
+                    format!("✓ {name}")
+                } else {
+                    format!("   {name}")
+                };
+                if ui.menu_item(item_label).clicked() {
                     self.target_lang = code;
                     if !self.source.trim().is_empty() {
                         self.start_translation();
@@ -883,7 +890,7 @@ impl HelioApp {
         if resp.hovered() {
             ui.set_cursor(CursorIcon::Pointer);
         }
-        ui.tooltip(&resp, label);
+        let _ = label;
         resp.clicked()
     }
 
@@ -2714,17 +2721,27 @@ impl HelioApp {
         let lg = self.config.liquid_glass;
         let glass = glass_tokens(self.palette);
 
+        let page_title = match self.rail_page {
+            RailPage::Translate => "翻译与精读",
+            RailPage::Screenshot => "截图原位翻译",
+            RailPage::History => "翻译历史",
+            RailPage::Vocab => "生词本",
+            RailPage::Settings => "偏好设置",
+        };
+
         ui.column().fill().children(|ui| {
-            // 40px airy sky-mist drag strip — matches macOS UnifiedCompact traffic-light center (y=20pt) dead-on
+            // 32px clean top drag strip matching standard 28pt macOS transparent titlebar (ZERO click interception below!)
             ui.row()
                 .w_fill()
-                .h(40)
-                .pl(84)
+                .h(32)
+                .pl(78)
                 .pr(14)
-                .pt(1)
+                .gap(6)
                 .items_center()
                 .children(|ui| {
                     ui.text("Helio").text_sm().font_semibold().muted();
+                    ui.text("·").text_sm().muted();
+                    ui.text(page_title).text_sm().muted();
                 });
 
             ui.row().fill().children(|ui| {
@@ -2763,123 +2780,18 @@ impl HelioApp {
         let glass = glass_tokens(self.palette);
 
         ui.column().fill().children(|ui| {
-            // 40px sky-blue top strip — aligns borderless controls dead-center with UnifiedCompact traffic lights (y=20pt)
+            // 28px dedicated macOS titlebar drag strip — keeps ALL clickable Compact controls 100% below titlebar hit-test!
             ui.row()
                 .w_fill()
-                .h(40)
-                .pl(82)
+                .h(28)
+                .pl(78)
                 .pr(14)
                 .items_center()
-                .gap(4)
                 .children(|ui| {
-                    self.render_lang_source_btn(ui);
-                    ui.text("→").text_sm().muted();
-                    self.render_lang_target_btn(ui);
-
-                    ui.spacer();
-
-                    let pin_btn = if self.config.always_on_top {
-                        ui.button("已置顶")
-                            .icon(IconName::Pin)
-                            .icon_only()
-                            .primary()
-                            .small()
-                            .tooltip("取消置顶（点击复制后不自动保持置顶）")
-                    } else {
-                        ui.button("钉住置顶")
-                            .icon(IconName::Pin)
-                            .icon_only()
-                            .ghost()
-                            .small()
-                            .tooltip("钉住悬浮窗始终置顶")
-                    };
-                    if pin_btn.clicked() {
-                        self.config.always_on_top = !self.config.always_on_top;
-                        macos::set_window_floating(self.config.always_on_top);
-                        self.save_config();
-                        self.pending_toast = Some(if self.config.always_on_top {
-                            String::from("已钉住窗口置顶")
-                        } else {
-                            String::from("已取消窗口置顶")
-                        });
-                    }
-
-                    if self.dict_card.is_none() {
-                        let btn = if self.gloss_open {
-                            ui.button("逐词").primary().small()
-                        } else {
-                            ui.button("逐词").ghost().small()
-                        };
-                        if btn.clicked() {
-                            self.gloss_open = !self.gloss_open;
-                            if self.gloss_open {
-                                self.start_gloss();
-                            }
-                        }
-                    }
-
-                    if ui
-                        .button("复制")
-                        .icon(IconName::Copy)
-                        .icon_only()
-                        .ghost()
-                        .small()
-                        .tooltip("复制译文")
-                        .clicked()
-                    {
-                        if !self.result.trim().is_empty() {
-                            ui.copy_text(&self.result);
-                            self.pending_toast = Some(String::from("已复制译文"));
-                        }
-                    }
-
-                    let more = ui
-                        .button("更多")
-                        .icon(IconName::More)
-                        .icon_only()
-                        .ghost()
-                        .small()
-                        .tooltip("更多操作")
-                        .response();
-                    let starred = self.vocab.contains(self.source.trim());
-                    ui.dropdown_menu(&more).children(|ui| {
-                        if ui
-                            .menu_item("替换原文 (粘贴回原应用)")
-                            .icon(IconName::Replace)
-                            .clicked()
-                        {
-                            if !self.result.trim().is_empty() {
-                                macos::replace_selection_with_text(&self.result);
-                            }
-                        }
-                        if ui.menu_item("朗读原文").icon(IconName::Volume).clicked() {
-                            self.speak(&self.source);
-                        }
-                        if ui
-                            .menu_item(if starred { "取消收藏" } else { "收藏生词本" })
-                            .icon(IconName::Star)
-                            .clicked()
-                        {
-                            self.toggle_star_current();
-                        }
-                        ui.menu_separator();
-                        if ui.menu_item("从剪贴板翻译").icon(IconName::Clipboard).clicked() {
-                            if let Some(txt) = macos::read_clipboard_text() {
-                                self.source = txt;
-                                self.start_translation();
-                            }
-                        }
-                        if ui.menu_item("截图原位翻译 (⌥S)").icon(IconName::Crop).clicked() {
-                            self.enter_editorial();
-                            self.trigger_screenshot_capture();
-                        }
-                        if ui.menu_item("展开完整精读视图").icon(IconName::Expand).clicked() {
-                            self.enter_editorial();
-                        }
-                    });
+                    ui.text("Helio").text_sm().font_semibold().muted();
                 });
 
-            // Floating frosted glass / white sheet
+            // Floating white sheet housing Compact controls + translation (100% responsive clicks!)
             ui.column().fill().px(10).pb(10).children(|ui| {
                 let sheet = ui.column().fill();
                 let sheet = if lg {
@@ -2892,6 +2804,122 @@ impl HelioApp {
                     sheet.bg_surface().rounded(14).bordered().shadow_sm()
                 };
                 sheet.children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .h(42)
+                        .px(14)
+                        .items_center()
+                        .gap(4)
+                        .children(|ui| {
+                            self.render_lang_source_btn(ui);
+                            ui.text("→").text_sm().muted();
+                            self.render_lang_target_btn(ui);
+
+                            ui.spacer();
+
+                            let pin_btn = if self.config.always_on_top {
+                                ui.button("已置顶")
+                                    .icon(IconName::Pin)
+                                    .icon_only()
+                                    .primary()
+                                    .small()
+                                    .tooltip("取消置顶")
+                            } else {
+                                ui.button("钉住置顶")
+                                    .icon(IconName::Pin)
+                                    .icon_only()
+                                    .ghost()
+                                    .small()
+                                    .tooltip("钉住悬浮窗始终置顶")
+                            };
+                            if pin_btn.clicked() {
+                                self.config.always_on_top = !self.config.always_on_top;
+                                macos::set_window_floating(self.config.always_on_top);
+                                self.save_config();
+                                self.pending_toast = Some(if self.config.always_on_top {
+                                    String::from("已钉住窗口置顶")
+                                } else {
+                                    String::from("已取消窗口置顶")
+                                });
+                            }
+
+                            if self.dict_card.is_none() {
+                                let btn = if self.gloss_open {
+                                    ui.button("逐词").primary().small()
+                                } else {
+                                    ui.button("逐词").ghost().small()
+                                };
+                                if btn.clicked() {
+                                    self.gloss_open = !self.gloss_open;
+                                    if self.gloss_open {
+                                        self.start_gloss();
+                                    }
+                                }
+                            }
+
+                            if ui
+                                .button("复制")
+                                .icon(IconName::Copy)
+                                .icon_only()
+                                .ghost()
+                                .small()
+                                .tooltip("复制译文")
+                                .clicked()
+                            {
+                                if !self.result.trim().is_empty() {
+                                    ui.copy_text(&self.result);
+                                    self.pending_toast = Some(String::from("已复制译文"));
+                                }
+                            }
+
+                            let more = ui
+                                .button("更多")
+                                .icon(IconName::More)
+                                .icon_only()
+                                .ghost()
+                                .small()
+                                .tooltip("更多操作")
+                                .response();
+                            let starred = self.vocab.contains(self.source.trim());
+                            ui.dropdown_menu(&more).children(|ui| {
+                                if ui
+                                    .menu_item("替换原文 (粘贴回原应用)")
+                                    .icon(IconName::Replace)
+                                    .clicked()
+                                {
+                                    if !self.result.trim().is_empty() {
+                                        macos::replace_selection_with_text(&self.result);
+                                    }
+                                }
+                                if ui.menu_item("朗读原文").icon(IconName::Volume).clicked() {
+                                    self.speak(&self.source);
+                                }
+                                if ui
+                                    .menu_item(if starred { "取消收藏" } else { "收藏生词本" })
+                                    .icon(IconName::Star)
+                                    .clicked()
+                                {
+                                    self.toggle_star_current();
+                                }
+                                ui.menu_separator();
+                                if ui.menu_item("从剪贴板翻译").icon(IconName::Clipboard).clicked() {
+                                    if let Some(txt) = macos::read_clipboard_text() {
+                                        self.source = txt;
+                                        self.start_translation();
+                                    }
+                                }
+                                if ui.menu_item("截图原位翻译 (⌥S)").icon(IconName::Crop).clicked() {
+                                    self.enter_editorial();
+                                    self.trigger_screenshot_capture();
+                                }
+                                if ui.menu_item("展开完整精读视图").icon(IconName::Expand).clicked() {
+                                    self.enter_editorial();
+                                }
+                            });
+                        });
+
+                    ui.separator();
+
                     let inline_compact_gloss = self.gloss_open
                         && !self.gloss_items.is_empty()
                         && self.dict_card.is_none();
@@ -2909,7 +2937,7 @@ impl HelioApp {
                         ui.row()
                             .w_fill()
                             .px(20)
-                            .pt(12)
+                            .pt(10)
                             .pb(10)
                             .gap(8)
                             .items_center()

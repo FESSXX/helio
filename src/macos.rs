@@ -5,16 +5,13 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Turn every Helio NSWindow into a seamless macOS Unified Toolbar + Full-Size Content View window
-/// (transparent titlebar, hidden system title, traffic lights vertically centered in a 52px header).
+/// Turn every Helio NSWindow into a clean transparent-titlebar Full-Size Content View window.
+/// Deliberately avoids attaching a dummy empty `NSToolbar` (which on macOS 26/27 expands the system
+/// titlebar hit-test region to ~52pt and swallows clicks on top rail/header controls!).
 #[cfg(target_os = "macos")]
 pub fn apply_unified_titlebar() {
-    use objc2::{MainThreadMarker, MainThreadOnly};
-    use objc2_app_kit::{
-        NSApplication, NSToolbar, NSWindowStyleMask, NSWindowTitleVisibility,
-        NSWindowToolbarStyle,
-    };
-    use objc2_foundation::NSString;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSWindowStyleMask, NSWindowTitleVisibility};
 
     let Some(mtm) = MainThreadMarker::new() else {
         return;
@@ -26,10 +23,6 @@ pub fn apply_unified_titlebar() {
             win.setStyleMask(mask | NSWindowStyleMask::FullSizeContentView);
             win.setTitlebarAppearsTransparent(true);
             win.setTitleVisibility(NSWindowTitleVisibility::Hidden);
-            let id = NSString::from_str("io.sunflower.helio.unified-toolbar");
-            let toolbar = NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), &id);
-            win.setToolbar(Some(&toolbar));
-            win.setToolbarStyle(NSWindowToolbarStyle::UnifiedCompact);
         }
     }
 }
