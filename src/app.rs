@@ -82,7 +82,6 @@ impl TranslateStyle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScreenshotViewMode {
     InPlace,
-    Original,
     TextCompare,
 }
 
@@ -1415,11 +1414,14 @@ impl HelioApp {
                 } if req_id == self.shot.req_id => {
                     self.shot.rendered_preview = rendered_preview;
                     self.shot.rendered_png = Some(rendered_png);
+                    // Drop duplicate original preview bitmap immediately to save ~3-4 MB RAM
+                    self.shot.orig_preview = None;
                     self.shot.view = ScreenshotViewMode::InPlace;
                     self.shot.result = full_text;
                     self.shot.streaming = false;
                     self.shot.error_msg = None;
                     self.shot.status.clear();
+                    macos::trim_idle_memory();
                 }
                 AsyncEvent::ScreenshotError { req_id, message }
                     if req_id == self.shot.req_id =>
@@ -2400,14 +2402,14 @@ impl HelioApp {
     fn render_screenshot_page(&mut self, ui: &mut Ui<'_>) {
         let has_rendered = self.shot.rendered_preview.is_some();
         let has_orig = self.shot.orig_preview.is_some();
-        let has_image = self.shot.orig_png.is_some() || has_orig;
+        let has_image = self.shot.orig_png.is_some() || has_orig || has_rendered;
         let (win_w, _) = ui.window_size();
         let narrow = win_w < 640.0;
         let very_narrow = win_w < 540.0;
         let hpad: f32 = if narrow { 12.0 } else { 24.0 };
 
-        if !has_rendered && self.shot.view == ScreenshotViewMode::InPlace && has_orig {
-            self.shot.view = ScreenshotViewMode::Original;
+        if !has_rendered && self.shot.view == ScreenshotViewMode::InPlace && !self.shot.streaming {
+            self.shot.view = ScreenshotViewMode::TextCompare;
         }
 
         // Unified Sheet Top Bar — adapts cleanly down to 480×340 without clipping buttons or tabs
@@ -2423,25 +2425,14 @@ impl HelioApp {
                 }
                 self.render_shot_lang_target_btn(ui);
 
-                if has_image && !very_narrow {
-                    if has_rendered {
-                        ui.tabs(
-                            &mut self.shot.view,
-                            &[
-                                (ScreenshotViewMode::InPlace, "原位换字"),
-                                (ScreenshotViewMode::Original, "看原图"),
-                                (ScreenshotViewMode::TextCompare, "图译对照"),
-                            ],
-                        );
-                    } else {
-                        ui.tabs(
-                            &mut self.shot.view,
-                            &[
-                                (ScreenshotViewMode::Original, "看原图"),
-                                (ScreenshotViewMode::TextCompare, "图译对照"),
-                            ],
-                        );
-                    }
+                if has_rendered && !very_narrow {
+                    ui.tabs(
+                        &mut self.shot.view,
+                        &[
+                            (ScreenshotViewMode::InPlace, "原位换字"),
+                            (ScreenshotViewMode::TextCompare, "译文对照"),
+                        ],
+                    );
                 }
 
                 ui.spacer();
@@ -2476,7 +2467,7 @@ impl HelioApp {
                 }
             });
 
-        if has_image && very_narrow {
+        if has_rendered && very_narrow {
             ui.row()
                 .w_fill()
                 .h(36)
@@ -2484,24 +2475,13 @@ impl HelioApp {
                 .pb(4)
                 .items_center()
                 .children(|ui| {
-                    if has_rendered {
-                        ui.tabs(
-                            &mut self.shot.view,
-                            &[
-                                (ScreenshotViewMode::InPlace, "原位换字"),
-                                (ScreenshotViewMode::Original, "看原图"),
-                                (ScreenshotViewMode::TextCompare, "图译对照"),
-                            ],
-                        );
-                    } else {
-                        ui.tabs(
-                            &mut self.shot.view,
-                            &[
-                                (ScreenshotViewMode::Original, "看原图"),
-                                (ScreenshotViewMode::TextCompare, "图译对照"),
-                            ],
-                        );
-                    }
+                    ui.tabs(
+                        &mut self.shot.view,
+                        &[
+                            (ScreenshotViewMode::InPlace, "原位换字"),
+                            (ScreenshotViewMode::TextCompare, "译文对照"),
+                        ],
+                    );
                 });
         }
 
@@ -2559,17 +2539,12 @@ impl HelioApp {
                             });
                     }
 
-                    // Pick which bitmap to display based on the user's selected mode
-                    let active_bmp = match self.shot.view {
-                        ScreenshotViewMode::InPlace => self
-                            .shot
-                            .rendered_preview
-                            .as_ref()
-                            .or(self.shot.orig_preview.as_ref()),
-                        ScreenshotViewMode::Original | ScreenshotViewMode::TextCompare => {
-                            self.shot.orig_preview.as_ref()
-                        }
-                    };
+                    // Always display the translated in-place image once ready (falling back to orig preview only while loading)
+                    let active_bmp = self
+                        .shot
+                        .rendered_preview
+                        .as_ref()
+                        .or(self.shot.orig_preview.as_ref());
 
                     // Compact info bar: exact captured dimensions + OCR block count + 1-click free memory
                     if self.shot.orig_dims.is_some()
