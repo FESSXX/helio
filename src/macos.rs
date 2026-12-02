@@ -37,6 +37,34 @@ pub fn apply_unified_titlebar() {
 #[cfg(not(target_os = "macos"))]
 pub fn apply_unified_titlebar() {}
 
+/// Set real-time macOS window opacity (`0.65..=1.0`) via native `NSWindow::setAlphaValue`.
+#[cfg(target_os = "macos")]
+pub fn set_window_opacity(opacity: f64) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSApplication;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let alpha = opacity.clamp(0.65, 1.0);
+    let app = NSApplication::sharedApplication(mtm);
+    for win in app.windows().iter() {
+        win.setAlphaValue(alpha);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_window_opacity(_opacity: f64) {}
+
+/// Open `~/.config/helio` in macOS Finder for easy backup/inspection of config, history & vocab.
+pub fn open_config_dir() {
+    if let Some(home) = std::env::var_os("HOME") {
+        let dir = PathBuf::from(home).join(".config").join("helio");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = Command::new("open").arg(dir).spawn();
+    }
+}
+
 /// Restore crisp 100% opaque window presentation so CPUI text & buttons stay razor-sharp.
 #[cfg(target_os = "macos")]
 pub fn apply_native_liquid_glass(_enabled: bool, _dark: bool) {
@@ -571,9 +599,9 @@ pub fn read_clipboard_png() -> Result<Vec<u8>, String> {
     Ok(png_bytes)
 }
 
-/// Speak text using macOS built-in offline TTS (`/usr/bin/say`).
+/// Speak text using macOS built-in offline TTS (`/usr/bin/say`) with configurable speech rate (WPM).
 /// Tracks only Helio's own child process so rapid clicks cancel cleanly with zero UI-thread stall.
-pub fn speak_offline(text: &str) {
+pub fn speak_offline_with_rate(text: &str, rate_wpm: u32) {
     static SAY_CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
     let cleaned = text.trim();
     if cleaned.is_empty() {
@@ -602,15 +630,20 @@ pub fn speak_offline(text: &str) {
         "Samantha"
     };
 
+    let rate = rate_wpm.clamp(120, 300).to_string();
     if let Ok(child) = Command::new("say")
-        .args(["-v", voice, cleaned])
+        .args(["-v", voice, "-r", &rate, cleaned])
         .spawn()
-        .or_else(|_| Command::new("say").arg(cleaned).spawn())
+        .or_else(|_| Command::new("say").args(["-r", &rate, cleaned]).spawn())
     {
         if let Ok(mut slot) = lock.lock() {
             *slot = Some(child);
         }
     }
+}
+
+pub fn speak_offline(text: &str) {
+    speak_offline_with_rate(text, 190);
 }
 
 /// Interactive region screenshot using macOS native `screencapture -i -x`, returning PNG bytes.

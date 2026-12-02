@@ -534,6 +534,32 @@ where
     Ok(strip_think(&full))
 }
 
+/// Quick connectivity & latency probe against the configured OpenAI-compatible endpoint.
+pub async fn test_api_connection(api_base: &str, api_key: &str) -> Result<u128, String> {
+    let client = make_client()?;
+    let start = std::time::Instant::now();
+    let payload = json!({
+        "model": "Index-Translate-2B",
+        "messages": [{"role": "user", "content": "请将以下英语文本翻译为中文，直接输出翻译结果：Hello"}],
+        "temperature": 0.0,
+        "max_tokens": 16,
+        "stream": false,
+        "chat_template_kwargs": { "enable_thinking": false }
+    });
+    let mut builder = client.post(endpoint_url(api_base)).json(&payload);
+    if !api_key.trim().is_empty() {
+        builder = builder.bearer_auth(api_key.trim());
+    }
+    let resp = builder
+        .send()
+        .await
+        .map_err(|e| format!("连接失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("端点返回 HTTP {}", resp.status()));
+    }
+    Ok(start.elapsed().as_millis())
+}
+
 /// Request both atomic word-by-word gloss tokens AND structural clause/phrase breakdown in one call.
 pub async fn fetch_word_gloss(
     api_base: &str,

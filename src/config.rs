@@ -11,6 +11,7 @@ use crate::translate::{DEFAULT_API_BASE, ModelChoice};
 pub struct AppConfig {
     pub palette: PaletteId,
     pub liquid_glass: bool,
+    pub window_opacity: f64,
     pub font_size: f64,
     pub density: Density,
     pub display_mode: DisplayMode,
@@ -18,6 +19,9 @@ pub struct AppConfig {
     pub model: ModelChoice,
     pub style: TranslateStyle,
     pub auto_dict_card: bool,
+    pub auto_copy_result: bool,
+    pub auto_gloss: bool,
+    pub tts_rate: f64,
     pub hide_on_close: bool,
     pub always_on_top: bool,
     pub api_base: String,
@@ -33,6 +37,7 @@ impl Default for AppConfig {
         Self {
             palette: PaletteId::Sky,
             liquid_glass: false,
+            window_opacity: 1.0,
             font_size: 14.0,
             density: Density::Standard,
             display_mode: DisplayMode::Editorial,
@@ -40,6 +45,9 @@ impl Default for AppConfig {
             model: ModelChoice::Auto,
             style: TranslateStyle::Natural,
             auto_dict_card: true,
+            auto_copy_result: false,
+            auto_gloss: false,
+            tts_rate: 190.0,
             hide_on_close: true,
             always_on_top: false,
             api_base: DEFAULT_API_BASE.to_string(),
@@ -103,6 +111,21 @@ impl AppConfig {
             parts.push(custom.trim());
         }
         parts.join(", ")
+    }
+
+    pub fn add_blacklist(&mut self, app_name: &str) {
+        let trimmed = app_name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !self
+            .blacklist_apps
+            .iter()
+            .any(|x| x.eq_ignore_ascii_case(trimmed))
+        {
+            self.blacklist_apps.push(trimmed.to_string());
+            self.save();
+        }
     }
 
     pub fn toggle_blacklist(&mut self, app_name: &str) {

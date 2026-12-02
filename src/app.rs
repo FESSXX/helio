@@ -15,7 +15,8 @@ use crate::theme::{Density, GlassTokens, PaletteId, build_themes, glass_tokens, 
 use crate::translate::{
     ClauseItem, DEFAULT_API_BASE, DictCard, GlossAnalysis, GlossItem, LangCode, ModelChoice,
     TranslateRequest, detect_language, fetch_dict_card, fetch_word_gloss, is_single_word,
-    smart_target_for, stream_translate, stream_translate_image, translate_ocr_blocks,
+    smart_target_for, stream_translate, stream_translate_image, test_api_connection,
+    translate_ocr_blocks,
 };
 use crate::tray::HelioTray;
 use crate::vocab::VocabStore;
@@ -103,6 +104,7 @@ pub enum AsyncEvent {
         full_text: String,
     },
     ScreenshotCancelled(String),
+    ApiTestFinished(Result<u128, String>),
 }
 
 /// Shared cross-thread inbox + CPUI waker handle.
@@ -237,10 +239,14 @@ pub struct HelioApp {
     history: HistoryStore,
     history_query: String,
     vocab: VocabStore,
+    vocab_query: String,
+    custom_blacklist_input: String,
+    api_testing: bool,
     app_icon: Option<Bitmap>,
     perm_accessibility: bool,
     perm_screen_recording: bool,
     pending_toast: Option<String>,
+    pending_auto_copy: Option<String>,
 }
 
 impl HelioApp {
@@ -288,7 +294,7 @@ impl HelioApp {
             active_gloss_task: None,
             dict_card: None,
             dict_loading: false,
-            gloss_open: false,
+            gloss_open: cfg.auto_gloss,
             gloss_loading: false,
             gloss_items: Vec::new(),
             gloss_clauses: Vec::new(),
@@ -303,10 +309,14 @@ impl HelioApp {
             history: HistoryStore::load(),
             history_query: String::new(),
             vocab: VocabStore::load(),
+            vocab_query: String::new(),
+            custom_blacklist_input: String::new(),
+            api_testing: false,
             app_icon: Bitmap::from_png(include_bytes!("../assets/icon_ui.png")).ok(),
             perm_accessibility: macos::is_accessibility_granted(),
             perm_screen_recording: macos::is_screen_recording_granted(),
             pending_toast: None,
+            pending_auto_copy: None,
         }
     }
 
@@ -350,6 +360,10 @@ impl HelioApp {
             macos::set_window_floating(true);
         }
         self.save_config();
+    }
+
+    fn speak(&self, text: &str) {
+        macos::speak_offline_with_rate(text, self.config.tts_rate.round() as u32);
     }
 
     fn refresh_permissions(&mut self) {
@@ -458,6 +472,9 @@ impl HelioApp {
             }
         }));
 
+        if self.config.auto_gloss {
+            self.gloss_open = true;
+        }
         if self.gloss_open {
             self.start_gloss();
         }
@@ -641,6 +658,9 @@ impl HelioApp {
                             self.target_lang.short_label(),
                         );
                     }
+                    if self.config.auto_copy_result && !self.result.trim().is_empty() {
+                        self.pending_auto_copy = Some(self.result.clone());
+                    }
                 }
                 AsyncEvent::StreamError { req_id, message } if req_id == self.req_id => {
                     self.streaming = false;
@@ -701,6 +721,13 @@ impl HelioApp {
                 }
                 AsyncEvent::ScreenshotCancelled(msg) => {
                     self.status = msg;
+                }
+                AsyncEvent::ApiTestFinished(res) => {
+                    self.api_testing = false;
+                    self.pending_toast = Some(match res {
+                        Ok(ms) => format!("端点连接正常 ✓（响应 {ms} ms）"),
+                        Err(e) => format!("测试失败：{e}"),
+                    });
                 }
                 _ => {}
             }
@@ -966,7 +993,7 @@ impl HelioApp {
                         .small()
                         .clicked()
                     {
-                        macos::speak_offline(&card.word);
+                        self.speak(&card.word);
                     }
                 });
 
@@ -1129,7 +1156,7 @@ impl HelioApp {
                             .tooltip("离线朗读此词")
                             .clicked()
                         {
-                            macos::speak_offline(&item.src);
+                            self.speak(&item.src);
                         }
                         if ui
                             .button(if is_starred { "★" } else { "☆" })
@@ -1241,7 +1268,7 @@ impl HelioApp {
                     ui.set_cursor(CursorIcon::Pointer);
                 }
                 if resp.clicked() {
-                    macos::speak_offline(&clause.src);
+                    self.speak(&clause.src);
                 }
             }
         });
@@ -1380,7 +1407,7 @@ impl HelioApp {
                         .small()
                         .clicked()
                     {
-                        macos::speak_offline(&self.source);
+                        self.speak(&self.source);
                     }
                     if ui
                         .button("清空")
@@ -1466,7 +1493,7 @@ impl HelioApp {
                                 .tooltip("离线朗读译文")
                                 .clicked()
                             {
-                                macos::speak_offline(&self.result);
+                                self.speak(&self.result);
                             }
                             if ui
                                 .button("重新翻译")
@@ -1859,7 +1886,7 @@ impl HelioApp {
                                             .tooltip("离线朗读原文")
                                             .clicked()
                                         {
-                                            macos::speak_offline(&item.source);
+                                            self.speak(&item.source);
                                             action_handled = true;
                                         }
                                         if ui
@@ -1931,15 +1958,23 @@ impl HelioApp {
     }
 
     fn render_vocab_page(&mut self, ui: &mut Ui<'_>) {
-        // Unified 48px Sheet Top Bar (px=24 grid — zero double header!)
+        let query = self.vocab_query.trim().to_lowercase();
+        let mut load_word: Option<String> = None;
+
+        // Unified 48px Sheet Top Bar (px=24 grid — matches History search bar!)
         ui.row()
             .w_fill()
             .h(48)
             .px(24)
+            .gap(10)
             .items_center()
             .children(|ui| {
                 ui.heading(format!("生词本 ({})", self.vocab.items.len()));
                 ui.spacer();
+                ui.text_input(&mut self.vocab_query)
+                    .w(190)
+                    .small()
+                    .placeholder("搜索生词或释义…");
                 if ui
                     .button("复制为 Markdown")
                     .icon(IconName::Copy)
@@ -1959,7 +1994,6 @@ impl HelioApp {
             .py(16)
             .gap(10)
             .children(|ui| {
-
                 if self.vocab.items.is_empty() {
                     ui.column()
                         .w_fill()
@@ -1967,47 +2001,94 @@ impl HelioApp {
                         .bg_muted()
                         .rounded(10)
                         .children(|ui| {
-                            ui.text("暂无收藏词条。在翻译页点「收藏 ☆」即可保存在 ~/.config/helio/vocab.json。")
+                            ui.text("暂无收藏词条。在翻译页点「收藏 ☆」或词卡右上角星标即可保存在 ~/.config/helio/vocab.json。")
                                 .text_sm()
                                 .muted();
                         });
                 } else {
-                    let mut remove_idx = None;
-                    for (idx, item) in self.vocab.items.iter().enumerate() {
-                        ui.column()
-                            .w_fill()
-                            .p(12)
-                            .gap(4)
-                            .bg_muted()
-                            .rounded(10)
-                            .children(|ui| {
-                                ui.row().w_fill().items_center().gap(8).children(|ui| {
-                                    ui.text(&item.word).font_semibold();
-                                    if !item.reading.is_empty() {
-                                        ui.text(&item.reading).text_sm().muted();
-                                    }
-                                    ui.spacer();
-                                    if ui
-                                        .button("朗读")
-                                        .icon(IconName::Volume)
-                                        .ghost()
-                                        .small()
-                                        .clicked()
-                                    {
-                                        macos::speak_offline(&item.word);
-                                    }
-                                    if ui.button("移除").ghost().small().clicked() {
-                                        remove_idx = Some(idx);
-                                    }
+                    let filtered: Vec<_> = self
+                        .vocab
+                        .items
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, it)| {
+                            query.is_empty()
+                                || it.word.to_lowercase().contains(&query)
+                                || it.meaning.to_lowercase().contains(&query)
+                        })
+                        .map(|(i, it)| (i, it.clone()))
+                        .collect();
+
+                    if filtered.is_empty() {
+                        ui.text("没有匹配该关键词的生词").text_sm().muted();
+                    } else {
+                        let mut remove_idx = None;
+                        let hover_bg = ui.theme().secondary;
+                        for (orig_idx, item) in &filtered {
+                            let mut action_handled = false;
+                            let (_, resp) = ui
+                                .column()
+                                .w_fill()
+                                .p(12)
+                                .gap(4)
+                                .bg_muted()
+                                .rounded(10)
+                                .hover(|s| s.bg(hover_bg))
+                                .children_with_response(|ui| {
+                                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                                        ui.text(&item.word).font_semibold();
+                                        if !item.reading.is_empty() {
+                                            ui.text(&item.reading).text_sm().muted();
+                                        }
+                                        ui.spacer();
+                                        if ui
+                                            .button("朗读")
+                                            .icon(IconName::Volume)
+                                            .icon_only()
+                                            .ghost()
+                                            .small()
+                                            .tooltip("离线朗读")
+                                            .clicked()
+                                        {
+                                            self.speak(&item.word);
+                                            action_handled = true;
+                                        }
+                                        if ui
+                                            .button("移除")
+                                            .icon(IconName::Trash)
+                                            .icon_only()
+                                            .ghost()
+                                            .small()
+                                            .tooltip("从生词本移除")
+                                            .clicked()
+                                        {
+                                            remove_idx = Some(*orig_idx);
+                                            action_handled = true;
+                                        }
+                                    });
+                                    ui.text(&item.meaning).text_sm().muted();
                                 });
-                                ui.text(&item.meaning).text_sm().muted();
-                            });
-                    }
-                    if let Some(i) = remove_idx {
-                        self.vocab.remove(i);
+                            if !action_handled {
+                                if resp.hovered() {
+                                    ui.set_cursor(CursorIcon::Pointer);
+                                }
+                                if resp.clicked() {
+                                    load_word = Some(item.word.clone());
+                                }
+                            }
+                        }
+                        if let Some(i) = remove_idx {
+                            self.vocab.remove(i);
+                        }
                     }
                 }
             });
+
+        if let Some(word) = load_word {
+            self.source = word;
+            self.source_editing = false;
+            self.start_translation();
+        }
     }
 
     fn render_settings_page(&mut self, ui: &mut Ui<'_>) {
@@ -2026,9 +2107,9 @@ impl HelioApp {
                 ui.tabs(
                     &mut self.settings_tab,
                     &[
-                        (SettingsTab::Appearance, "外观与主题"),
+                        (SettingsTab::Appearance, "外观与透明"),
                         (SettingsTab::Engine, "划词与引擎"),
-                        (SettingsTab::Permissions, "权限引导"),
+                        (SettingsTab::Permissions, "快捷键与权限"),
                     ],
                 );
                 if self.settings_tab == SettingsTab::Permissions && prev != SettingsTab::Permissions
@@ -2104,7 +2185,30 @@ impl HelioApp {
                         .bg_muted()
                         .rounded(10)
                         .children(|ui| {
-                            ui.heading("字号与呼吸密度");
+                            ui.heading("窗口透明度与排版密度");
+                            ui.row().w_fill().gap(12).items_center().children(|ui| {
+                                ui.row().w(108).children(|ui| {
+                                    ui.text("窗口不透明度").text_sm();
+                                });
+                                if ui
+                                    .slider(&mut self.config.window_opacity, 0.70..=1.0)
+                                    .step(0.02)
+                                    .changed()
+                                {
+                                    macos::set_window_opacity(self.config.window_opacity);
+                                    config_dirty = true;
+                                }
+                                ui.text(format!("{:.0}%", self.config.window_opacity * 100.0))
+                                    .text_sm()
+                                    .muted();
+                                if (self.config.window_opacity - 1.0).abs() > 0.005 {
+                                    if ui.button("100%").ghost().small().clicked() {
+                                        self.config.window_opacity = 1.0;
+                                        macos::set_window_opacity(1.0);
+                                        config_dirty = true;
+                                    }
+                                }
+                            });
                             ui.row().w_fill().gap(12).items_center().children(|ui| {
                                 ui.row().w(108).children(|ui| {
                                     ui.text("正文字号").text_sm();
@@ -2170,6 +2274,25 @@ impl HelioApp {
                                 config_dirty = true;
                             }
                             if ui
+                                .switch(
+                                    &mut self.config.auto_copy_result,
+                                    "翻译完成后自动复制译文到剪贴板",
+                                )
+                                .changed()
+                            {
+                                config_dirty = true;
+                            }
+                            if ui
+                                .switch(
+                                    &mut self.config.auto_gloss,
+                                    "翻译时默认开启原文逐词高亮与短句拆解",
+                                )
+                                .changed()
+                            {
+                                self.gloss_open = self.config.auto_gloss;
+                                config_dirty = true;
+                            }
+                            if ui
                                 .switch(&mut self.config.always_on_top, "主窗口始终置顶悬浮")
                                 .changed()
                             {
@@ -2185,9 +2308,39 @@ impl HelioApp {
                             {
                                 config_dirty = true;
                             }
-                            ui.text("快捷键：⌥D 跨应用划词翻译（极简模式下跟随光标弹出） · ⌥S 区域截图原位换字")
-                                .text_sm()
-                                .muted();
+                        });
+
+                    ui.column()
+                        .w_fill()
+                        .p(16)
+                        .gap(10)
+                        .bg_muted()
+                        .rounded(10)
+                        .children(|ui| {
+                            ui.heading("离线语音朗读（macOS TTS）");
+                            ui.row().w_fill().gap(12).items_center().children(|ui| {
+                                ui.row().w(108).children(|ui| {
+                                    ui.text("朗读语速").text_sm();
+                                });
+                                if ui
+                                    .slider(&mut self.config.tts_rate, 140.0..=260.0)
+                                    .step(10.0)
+                                    .changed()
+                                {
+                                    config_dirty = true;
+                                }
+                                ui.text(format!("{:.0} 词/分", self.config.tts_rate))
+                                    .text_sm()
+                                    .muted();
+                                if ui
+                                    .button("试听")
+                                    .icon(IconName::Volume)
+                                    .small()
+                                    .clicked()
+                                {
+                                    self.speak("Helio translates effortlessly on macOS.");
+                                }
+                            });
                         });
 
                     ui.column()
@@ -2229,7 +2382,7 @@ impl HelioApp {
 
                     ui.column()
                         .w_fill()
-                        .p(14)
+                        .p(16)
                         .gap(8)
                         .bg_muted()
                         .rounded(10)
@@ -2251,6 +2404,45 @@ impl HelioApp {
                                     if btn.clicked() {
                                         self.config.toggle_blacklist(app_name);
                                     }
+                                }
+                                // Also display any custom user-added blacklisted apps so they can be removed in 1 click
+                                let custom_apps: Vec<String> = self
+                                    .config
+                                    .blacklist_apps
+                                    .iter()
+                                    .filter(|a| {
+                                        !AppConfig::KNOWN_BLACKLIST_CANDIDATES
+                                            .iter()
+                                            .any(|k| k.eq_ignore_ascii_case(a))
+                                    })
+                                    .cloned()
+                                    .collect();
+                                for custom_app in custom_apps {
+                                    if ui
+                                        .button(format!("✓ {custom_app} ×"))
+                                        .primary()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        self.config.toggle_blacklist(&custom_app);
+                                    }
+                                }
+                            });
+                            ui.row().pt(4).gap(8).items_center().children(|ui| {
+                                let add_resp = ui
+                                    .text_input(&mut self.custom_blacklist_input)
+                                    .w(210)
+                                    .small()
+                                    .placeholder("自定义应用名，如 Blender…")
+                                    .response();
+                                let clicked_add = ui.button("添加").small().clicked();
+                                if (add_resp.submitted() || clicked_add)
+                                    && !self.custom_blacklist_input.trim().is_empty()
+                                {
+                                    let name = self.custom_blacklist_input.trim().to_string();
+                                    self.config.add_blacklist(&name);
+                                    self.custom_blacklist_input.clear();
+                                    self.pending_toast = Some(format!("已将 {name} 加入黑名单"));
                                 }
                             });
                         });
@@ -2313,6 +2505,21 @@ impl HelioApp {
                                     self.api_dirty = false;
                                     self.pending_toast = Some(String::from("已保存翻译引擎配置"));
                                 }
+                                if ui
+                                    .button(if self.api_testing { "测试中…" } else { "测试连接" })
+                                    .small()
+                                    .loading(self.api_testing)
+                                    .clicked()
+                                {
+                                    self.api_testing = true;
+                                    let base = self.api_base.clone();
+                                    let key = self.api_key.clone();
+                                    let bridge = self.bridge.clone();
+                                    self.rt.spawn(async move {
+                                        let res = test_api_connection(&base, &key).await;
+                                        bridge.push(AsyncEvent::ApiTestFinished(res));
+                                    });
+                                }
                                 if ui.button("恢复 B 站免费端点").ghost().small().clicked() {
                                     self.api_base = DEFAULT_API_BASE.to_string();
                                     self.api_key.clear();
@@ -2327,7 +2534,32 @@ impl HelioApp {
                 SettingsTab::Permissions => {
                     ui.column()
                         .w_fill()
-                        .p(14)
+                        .p(16)
+                        .gap(8)
+                        .bg_muted()
+                        .rounded(10)
+                        .children(|ui| {
+                            ui.heading("快捷键速查");
+                            ui.grid_cols(2).w_fill().gap(8).children(|ui| {
+                                for (key, desc) in [
+                                    ("⌥D", "跨应用抓取选中文本翻译"),
+                                    ("⌥S", "区域框选截图原位换字"),
+                                    ("⌘↩", "立即触发翻译"),
+                                    ("⌘⇧C", "一键复制当前译文"),
+                                    ("⌘1 ~ ⌘4 / ⌘,", "快速切换各功能页面与设置"),
+                                    ("Esc", "收起极简悬浮窗到后台"),
+                                ] {
+                                    ui.row().gap(8).items_center().children(|ui| {
+                                        ui.badge(key);
+                                        ui.text(desc).text_sm().muted();
+                                    });
+                                }
+                            });
+                        });
+
+                    ui.column()
+                        .w_fill()
+                        .p(16)
                         .gap(6)
                         .bg_muted()
                         .rounded(10)
@@ -2407,6 +2639,43 @@ impl HelioApp {
                                 }
                                 if ui.button("打开自动化设置").ghost().small().clicked() {
                                     macos::open_privacy_settings(macos::PrivacyPane::Automation);
+                                }
+                            });
+                        });
+
+                    ui.column()
+                        .w_fill()
+                        .p(16)
+                        .gap(8)
+                        .bg_muted()
+                        .rounded(10)
+                        .children(|ui| {
+                            ui.heading("本地数据与配置重置");
+                            ui.text("配置、历史记录与生词本均纯本地存储在 ~/.config/helio/，不上传任何个人隐私。")
+                                .text_sm()
+                                .muted();
+                            ui.row().pt(4).gap(8).children(|ui| {
+                                if ui.button("在访达中打开配置文件夹").small().clicked() {
+                                    macos::open_config_dir();
+                                }
+                                if ui.button("恢复全部默认设置").ghost().small().clicked() {
+                                    let def = AppConfig::default();
+                                    self.palette = def.palette;
+                                    self.font_size = def.font_size;
+                                    self.density = def.density;
+                                    self.display_mode = def.display_mode;
+                                    self.model = def.model;
+                                    self.style = def.style;
+                                    self.auto_dict_card = def.auto_dict_card;
+                                    self.hide_on_close = def.hide_on_close;
+                                    self.api_base = def.api_base.clone();
+                                    self.api_key = def.api_key.clone();
+                                    self.config = def;
+                                    self.config.save();
+                                    macos::set_window_opacity(1.0);
+                                    macos::set_window_floating(false);
+                                    retheme = true;
+                                    self.pending_toast = Some(String::from("已恢复全部默认设置"));
                                 }
                             });
                         });
@@ -2583,7 +2852,7 @@ impl HelioApp {
                             }
                         }
                         if ui.menu_item("朗读原文").icon(IconName::Volume).clicked() {
-                            macos::speak_offline(&self.source);
+                            self.speak(&self.source);
                         }
                         if ui
                             .menu_item(if starred { "取消收藏" } else { "收藏生词本" })
@@ -2712,6 +2981,7 @@ impl App for HelioApp {
                 self.config.liquid_glass,
                 self.palette.appearance() == Appearance::Dark,
             );
+            macos::set_window_opacity(self.config.window_opacity);
             self.titlebar_applied = true;
         }
         if !self.floating_applied {
@@ -2725,6 +2995,10 @@ impl App for HelioApp {
         self.drain_events();
         self.handle_shortcuts(ui);
 
+        if let Some(txt) = self.pending_auto_copy.take() {
+            ui.copy_text(&txt);
+            self.pending_toast = Some(String::from("已自动复制译文"));
+        }
         if let Some(msg) = self.pending_toast.take() {
             ui.toast(msg);
         }
