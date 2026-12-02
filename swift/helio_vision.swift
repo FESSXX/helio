@@ -288,12 +288,15 @@ func runRender(imagePath: String, overlaysPath: String, outPath: String) {
 }
 
 // =============================================================================
-// INTERACTIVE FULLSCREEN CAPTURE OVERLAY (Bob / Snipaste-style Retina Selector)
+// INTERACTIVE FULLSCREEN CAPTURE OVERLAY (Transparent Live Bob/Snipaste Selector)
+// Uses a 100% transparent borderless overlay (`isOpaque = false`, `.clear` bg)
+// inside proper `NSApplicationDelegate.applicationDidFinishLaunching` so it can
+// NEVER black-screen on macOS 15/26/27 or XDR displays.
 // Exit codes:
 //   0 = Captured & wrote cropped PNG to outPath
 //   1 = Cancelled by user (Esc / Right-click / Cancel button)
 //   2 = Copied cropped PNG to clipboard only (no OCR)
-//   3 = Screen capture unavailable (caller should fallback to screencapture -i)
+//   3 = Capture failed (caller falls back to screencapture -i)
 // =============================================================================
 
 enum DragMode {
@@ -310,11 +313,13 @@ final class CaptureWindow: NSWindow {
 
 final class CaptureCoordinator {
     let outPath: String
+    let primaryTop: CGFloat
     var windows: [CaptureWindow] = []
     var views: [CaptureOverlayView] = []
 
-    init(outPath: String) {
+    init(outPath: String, primaryTop: CGFloat) {
         self.outPath = outPath
+        self.primaryTop = primaryTop
     }
 
     func clearSelectionsExcept(_ active: CaptureOverlayView) {
@@ -323,11 +328,63 @@ final class CaptureCoordinator {
         }
     }
 
-    func finish(exitCode: Int32) {
+    func hideAllWindows() {
         for w in windows {
             w.orderOut(nil)
         }
+    }
+
+    func finish(exitCode: Int32) {
+        hideAllWindows()
         exit(exitCode)
+    }
+
+    /// Hide overlay cleanly, wait briefly for WindowServer flush, then capture exact Retina PNG via screencapture -R.
+    func captureRect(_ sel: CGRect, on screen: NSScreen, copyOnly: Bool) {
+        let gx = Int((screen.frame.minX + sel.minX).rounded())
+        let gy = Int((primaryTop - screen.frame.maxY + sel.minY).rounded())
+        let gw = max(1, Int(sel.width.rounded()))
+        let gh = max(1, Int(sel.height.rounded()))
+
+        hideAllWindows()
+        // Flush pending AppKit window orderOut before screencapture reads the framebuffer
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.06))
+
+        let targetPath: String
+        if copyOnly {
+            let ts = UInt64(Date().timeIntervalSince1970 * 1000)
+            targetPath = FileManager.default.temporaryDirectory
+                .appendingPathComponent("helio_copy_\(ts).png").path
+        } else {
+            targetPath = outPath
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        proc.arguments = ["-x", "-t", "png", "-R\(gx),\(gy),\(gw),\(gh)", targetPath]
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+        } catch {
+            exit(3)
+        }
+
+        guard proc.terminationStatus == 0,
+              let data = try? Data(contentsOf: URL(fileURLWithPath: targetPath)),
+              !data.isEmpty else {
+            try? FileManager.default.removeItem(atPath: targetPath)
+            exit(3)
+        }
+
+        if copyOnly {
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setData(data, forType: .png)
+            try? FileManager.default.removeItem(atPath: targetPath)
+            exit(2)
+        } else {
+            exit(0)
+        }
     }
 }
 
@@ -338,9 +395,35 @@ struct ToolbarButtonSpec {
     let primary: Bool
 }
 
+/// Quick check whether a pre-captured screen snapshot has real non-uniform pixels (not all-black).
+func imageHasVisibleContent(_ cg: CGImage) -> Bool {
+    guard cg.width >= 16, cg.height >= 16 else { return false }
+    let w = 16
+    let h = 16
+    var rgba = [UInt8](repeating: 0, count: w * h * 4)
+    let cs = CGColorSpaceCreateDeviceRGB()
+    guard let ctx = CGContext(
+        data: &rgba,
+        width: w,
+        height: h,
+        bitsPerComponent: 8,
+        bytesPerRow: w * 4,
+        space: cs,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else { return false }
+    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+    var nonZero = 0
+    for i in stride(from: 0, to: rgba.count, by: 4) {
+        if rgba[i] > 8 || rgba[i + 1] > 8 || rgba[i + 2] > 8 {
+            nonZero += 1
+        }
+    }
+    return nonZero >= 4
+}
+
 final class CaptureOverlayView: NSView {
-    let bgImage: CGImage
-    let bgNSImage: NSImage
+    let screenRef: NSScreen
+    var loupeImage: CGImage?
     weak var coordinator: CaptureCoordinator?
 
     var selection: CGRect? = nil
@@ -353,11 +436,12 @@ final class CaptureOverlayView: NSView {
     private var trackingAreaRef: NSTrackingArea?
 
     override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
     override var acceptsFirstResponder: Bool { true }
 
-    init(frame: CGRect, bgImage: CGImage, coordinator: CaptureCoordinator) {
-        self.bgImage = bgImage
-        self.bgNSImage = NSImage(cgImage: bgImage, size: frame.size)
+    init(frame: CGRect, screen: NSScreen, loupeImage: CGImage?, coordinator: CaptureCoordinator) {
+        self.screenRef = screen
+        self.loupeImage = loupeImage
         self.coordinator = coordinator
         super.init(frame: frame)
     }
@@ -387,10 +471,11 @@ final class CaptureOverlayView: NSView {
         needsDisplay = true
     }
 
-    private func scaleFactors() -> (Double, Double) {
-        let sx = Double(bgImage.width) / max(1.0, Double(bounds.width))
-        let sy = Double(bgImage.height) / max(1.0, Double(bounds.height))
-        return (sx, sy)
+    private func scaleFactor() -> Double {
+        if let cg = loupeImage {
+            return Double(cg.width) / max(1.0, Double(bounds.width))
+        }
+        return Double(screenRef.backingScaleFactor)
     }
 
     private func clampPoint(_ pt: CGPoint) -> CGPoint {
@@ -470,42 +555,14 @@ final class CaptureOverlayView: NSView {
         return (barRect, out)
     }
 
-    private func cropSelectionPNG() -> Data? {
-        guard let sel = selection, sel.width >= 4, sel.height >= 4 else { return nil }
-        let (sx, sy) = scaleFactors()
-        let rawRect = CGRect(
-            x: (Double(sel.minX) * sx).rounded(),
-            y: (Double(sel.minY) * sy).rounded(),
-            width: max(1.0, (Double(sel.width) * sx).rounded()),
-            height: max(1.0, (Double(sel.height) * sy).rounded())
-        )
-        let imgBounds = CGRect(x: 0, y: 0, width: bgImage.width, height: bgImage.height)
-        let cropRect = rawRect.intersection(imgBounds)
-        guard !cropRect.isNull, cropRect.width >= 1, cropRect.height >= 1,
-              let cropped = bgImage.cropping(to: cropRect) else {
-            return nil
-        }
-        let rep = NSBitmapImageRep(cgImage: cropped)
-        return rep.representation(using: .png, properties: [:])
-    }
-
     private func confirmTranslate() {
-        guard let data = cropSelectionPNG(), let coord = coordinator else { return }
-        do {
-            try data.write(to: URL(fileURLWithPath: coord.outPath))
-            coord.finish(exitCode: 0)
-        } catch {
-            fputs("Failed to write captured PNG: \(error)\n", stderr)
-            coord.finish(exitCode: 1)
-        }
+        guard let sel = selection, sel.width >= 4, sel.height >= 4 else { return }
+        coordinator?.captureRect(sel, on: screenRef, copyOnly: false)
     }
 
     private func copyOriginalOnly() {
-        guard let data = cropSelectionPNG(), let coord = coordinator else { return }
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setData(data, forType: .png)
-        coord.finish(exitCode: 2)
+        guard let sel = selection, sel.width >= 4, sel.height >= 4 else { return }
+        coordinator?.captureRect(sel, on: screenRef, copyOnly: true)
     }
 
     // MARK: - Mouse & Keyboard Events
@@ -645,23 +702,14 @@ final class CaptureOverlayView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
-        let wasCreating: Bool
-        if case .creating = dragMode { wasCreating = true } else { wasCreating = false }
         dragMode = .none
-
         if let sel = selection {
             if sel.width < 6 || sel.height < 6 {
                 clearSelection()
                 return
             }
-            if wasCreating {
-                // Keep selection open with floating action bar so user clearly sees & can fine-tune or press Enter / click 翻译
-                let (_, btns) = computeToolbarLayout(for: sel)
-                toolbarButtons = btns
-            } else {
-                let (_, btns) = computeToolbarLayout(for: sel)
-                toolbarButtons = btns
-            }
+            let (_, btns) = computeToolbarLayout(for: sel)
+            toolbarButtons = btns
         }
         NSCursor.crosshair.set()
         needsDisplay = true
@@ -694,7 +742,7 @@ final class CaptureOverlayView: NSView {
 
     // MARK: - Drawing
 
-    private func drawPill(text: String, at origin: CGPoint, fontSize: CGFloat = 12, bgAlpha: CGFloat = 0.78) {
+    private func drawPill(text: String, at origin: CGPoint, fontSize: CGFloat = 12, bgAlpha: CGFloat = 0.80) {
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .medium),
             .foregroundColor: NSColor.white,
@@ -709,7 +757,7 @@ final class CaptureOverlayView: NSView {
         let path = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
         NSColor(calibratedWhite: 0.08, alpha: bgAlpha).setFill()
         path.fill()
-        NSColor(calibratedWhite: 1.0, alpha: 0.16).setStroke()
+        NSColor(calibratedWhite: 1.0, alpha: 0.18).setStroke()
         path.lineWidth = 1.0
         path.stroke()
         (text as NSString).draw(
@@ -718,7 +766,27 @@ final class CaptureOverlayView: NSView {
         )
     }
 
-    private func drawMagnifier(around pt: CGPoint) {
+    private func drawMagnifierOrHud(around pt: CGPoint) {
+        let sf = scaleFactor()
+        let cx = Double(pt.x) * sf
+        let cy = Double(pt.y) * sf
+
+        guard let bgImage = loupeImage else {
+            // Clean compact HUD badge when magnifier snapshot isn't available (zero black box!)
+            let label: String
+            if let sel = selection, sel.width >= 2, sel.height >= 2 {
+                let pw = Int((Double(sel.width) * sf).rounded())
+                let ph = Int((Double(sel.height) * sf).rounded())
+                label = "\(pw) × \(ph) px · 松手微调 · ↩ 翻译"
+            } else {
+                label = "X \(Int(cx.rounded()))  Y \(Int(cy.rounded())) · 拖拽框选"
+            }
+            let hx = min(max(10, pt.x + 18), bounds.width - 210)
+            let hy = min(max(10, pt.y + 18), bounds.height - 36)
+            drawPill(text: label, at: CGPoint(x: hx, y: hy), fontSize: 11.5, bgAlpha: 0.82)
+            return
+        }
+
         let loupeW: CGFloat = 136
         let loupeImgH: CGFloat = 112
         let loupeFootH: CGFloat = 38
@@ -742,20 +810,19 @@ final class CaptureOverlayView: NSView {
         NSGraphicsContext.saveGraphicsState()
         cardPath.addClip()
 
-        // Background fill
         NSColor(calibratedWhite: 0.08, alpha: 0.94).setFill()
         cardRect.fill()
 
-        // 4x Retina pixel crop around cursor
-        let (sx, sy) = scaleFactors()
+        let sx = Double(bgImage.width) / max(1.0, Double(bounds.width))
+        let sy = Double(bgImage.height) / max(1.0, Double(bounds.height))
         let zoom: Double = 4.0
         let sampleW = Double(loupeW) * sx / zoom
         let sampleH = Double(loupeImgH) * sy / zoom
-        let cx = Double(pt.x) * sx
-        let cy = Double(pt.y) * sy
+        let px = Double(pt.x) * sx
+        let py = Double(pt.y) * sy
         let srcRect = CGRect(
-            x: max(0, min(Double(bgImage.width) - sampleW, cx - sampleW / 2.0)),
-            y: max(0, min(Double(bgImage.height) - sampleH, cy - sampleH / 2.0)),
+            x: max(0, min(Double(bgImage.width) - sampleW, px - sampleW / 2.0)),
+            y: max(0, min(Double(bgImage.height) - sampleH, py - sampleH / 2.0)),
             width: min(Double(bgImage.width), sampleW),
             height: min(Double(bgImage.height), sampleH)
         )
@@ -766,7 +833,6 @@ final class CaptureOverlayView: NSView {
             NSGraphicsContext.current?.imageInterpolation = .default
         }
 
-        // Crisp sky-blue crosshair at loupe center
         let midX = previewRect.midX
         let midY = previewRect.midY
         NSColor(srgbRed: 56/255, green: 146/255, blue: 240/255, alpha: 0.92).setStroke()
@@ -778,7 +844,6 @@ final class CaptureOverlayView: NSView {
         ch.line(to: CGPoint(x: midX, y: previewRect.maxY))
         ch.stroke()
 
-        // Footer bar with pixel coords / selection size
         let footRect = CGRect(x: lx, y: ly + loupeImgH, width: loupeW, height: loupeFootH)
         NSColor(calibratedWhite: 0.10, alpha: 0.96).setFill()
         footRect.fill()
@@ -789,7 +854,7 @@ final class CaptureOverlayView: NSView {
             let ph = Int((Double(sel.height) * sy).rounded())
             line1 = "\(pw) × \(ph) px"
         } else {
-            line1 = "X \(Int(cx.rounded()))  Y \(Int(cy.rounded()))"
+            line1 = "X \(Int(px.rounded()))  Y \(Int(py.rounded()))"
         }
         let attrs1: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold),
@@ -806,38 +871,38 @@ final class CaptureOverlayView: NSView {
 
         NSGraphicsContext.restoreGraphicsState()
 
-        // Crisp outer rim
         NSColor(calibratedWhite: 1.0, alpha: 0.35).setStroke()
         cardPath.lineWidth = 1.2
         cardPath.stroke()
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        // 1. Draw full frozen Retina screenshot
-        bgNSImage.draw(in: bounds)
+        // Clear backing store to 100% transparent so the real live desktop ALWAYS shines through!
+        NSColor.clear.setFill()
+        dirtyRect.fill(using: .copy)
 
         let skyBlue = NSColor(srgbRed: 56/255, green: 146/255, blue: 240/255, alpha: 1.0)
 
         if let sel = selection, sel.width >= 1, sel.height >= 1 {
-            // 2. Dim ONLY outside the selection rect (4 exact strips -> 100% bright spotlight inside!)
-            NSColor(calibratedWhite: 0.0, alpha: 0.44).setFill()
-            CGRect(x: 0, y: 0, width: bounds.width, height: sel.minY).fill()
-            CGRect(x: 0, y: sel.maxY, width: bounds.width, height: max(0, bounds.height - sel.maxY)).fill()
-            CGRect(x: 0, y: sel.minY, width: sel.minX, height: sel.height).fill()
-            CGRect(x: sel.maxX, y: sel.minY, width: max(0, bounds.width - sel.maxX), height: sel.height).fill()
+            // Dim ONLY outside the selection rect (selection interior stays 100% clear live screen!)
+            NSColor(calibratedWhite: 0.0, alpha: 0.42).setFill()
+            CGRect(x: 0, y: 0, width: bounds.width, height: sel.minY).fill(using: .sourceOver)
+            CGRect(x: 0, y: sel.maxY, width: bounds.width, height: max(0, bounds.height - sel.maxY)).fill(using: .sourceOver)
+            CGRect(x: 0, y: sel.minY, width: sel.minX, height: sel.height).fill(using: .sourceOver)
+            CGRect(x: sel.maxX, y: sel.minY, width: max(0, bounds.width - sel.maxX), height: sel.height).fill(using: .sourceOver)
 
-            // 3. Crisp 2pt Sky-Blue border + subtle inner hairline
+            // Crisp 2pt Sky-Blue border + subtle inner white rim
             let border = NSBezierPath(rect: sel.insetBy(dx: -1.0, dy: -1.0))
             skyBlue.setStroke()
             border.lineWidth = 2.0
             border.stroke()
 
             let inner = NSBezierPath(rect: sel.insetBy(dx: 0.5, dy: 0.5))
-            NSColor(calibratedWhite: 1.0, alpha: 0.5).setStroke()
+            NSColor(calibratedWhite: 1.0, alpha: 0.55).setStroke()
             inner.lineWidth = 0.8
             inner.stroke()
 
-            // 4. 8 resize handles (white circle + sky-blue stroke)
+            // 8 resize handles
             if sel.width >= 16 && sel.height >= 16 {
                 for h in handlePoints(for: sel) {
                     let dot = NSBezierPath(ovalIn: CGRect(x: h.x - 4.5, y: h.y - 4.5, width: 9, height: 9))
@@ -849,16 +914,16 @@ final class CaptureOverlayView: NSView {
                 }
             }
 
-            // 5. Floating pixel dimension pill above top-left of selection
-            let (sx, sy) = scaleFactors()
-            let pw = Int((Double(sel.width) * sx).rounded())
-            let ph = Int((Double(sel.height) * sy).rounded())
+            // Floating pixel dimension pill
+            let sf = scaleFactor()
+            let pw = Int((Double(sel.width) * sf).rounded())
+            let ph = Int((Double(sel.height) * sf).rounded())
             let dimText = "\(pw) × \(ph) px"
             let pillY = sel.minY >= 34 ? (sel.minY - 30) : (sel.minY + 8)
             let pillX = min(max(8, sel.minX), bounds.width - 140)
             drawPill(text: dimText, at: CGPoint(x: pillX, y: pillY))
 
-            // 6. Floating action toolbar when drag finished
+            // Floating action toolbar once drag finished
             if !isActivelyDragging() && sel.width >= 6 && sel.height >= 6 {
                 let (barRect, btns) = computeToolbarLayout(for: sel)
                 toolbarButtons = btns
@@ -897,17 +962,16 @@ final class CaptureOverlayView: NSView {
                 }
             }
 
-            // 7. Show 4x magnifier while actively dragging/resizing
             if isActivelyDragging() && mouseInside {
-                drawMagnifier(around: mousePt)
+                drawMagnifierOrHud(around: mousePt)
             }
         } else {
-            // Waiting for drag: gentle scrim + full-screen alignment crosshair + top hint pill + magnifier
-            NSColor(calibratedWhite: 0.0, alpha: 0.34).setFill()
-            bounds.fill()
+            // Waiting for drag: gentle 30% scrim + full-screen alignment crosshair + top hint pill + magnifier/HUD
+            NSColor(calibratedWhite: 0.0, alpha: 0.30).setFill()
+            bounds.fill(using: .sourceOver)
 
             if mouseInside {
-                NSColor(srgbRed: 56/255, green: 146/255, blue: 240/255, alpha: 0.60).setStroke()
+                NSColor(srgbRed: 56/255, green: 146/255, blue: 240/255, alpha: 0.65).setStroke()
                 let guide = NSBezierPath()
                 guide.lineWidth = 1.0
                 guide.setLineDash([4.0, 3.0], count: 2, phase: 0)
@@ -917,10 +981,9 @@ final class CaptureOverlayView: NSView {
                 guide.line(to: CGPoint(x: mousePt.x, y: bounds.height))
                 guide.stroke()
 
-                drawMagnifier(around: mousePt)
+                drawMagnifierOrHud(around: mousePt)
             }
 
-            // Top-center compact banner
             let banner = "拖拽框选要翻译的区域 · 松手可微调大小 · 回车 / 双击翻译 · Esc / 右键取消"
             let bAttrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
@@ -928,91 +991,107 @@ final class CaptureOverlayView: NSView {
             ]
             let bsz = (banner as NSString).size(withAttributes: bAttrs)
             let bx = max(12, (bounds.width - (bsz.width + 24)) / 2.0)
-            drawPill(text: banner, at: CGPoint(x: bx, y: 36), fontSize: 12.5, bgAlpha: 0.80)
+            drawPill(text: banner, at: CGPoint(x: bx, y: 36), fontSize: 12.5, bgAlpha: 0.82)
         }
+    }
+}
+
+final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
+    let outPath: String
+    var coordinator: CaptureCoordinator?
+
+    init(outPath: String) {
+        self.outPath = outPath
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let screens = NSScreen.screens
+        guard !screens.isEmpty else {
+            exit(3)
+        }
+
+        // Best-effort pre-snapshot ONLY for the optional 4x magnifier loupe (verified non-black!).
+        // Even if this fails or returns blank, the overlay stays 100% transparent over the real screen.
+        let ts = UInt64(Date().timeIntervalSince1970 * 1000)
+        let tmpDir = FileManager.default.temporaryDirectory
+        var tmpPaths: [String] = []
+        for i in 0..<screens.count {
+            tmpPaths.append(tmpDir.appendingPathComponent("helio_loupe_\(ts)_\(i).png").path)
+        }
+        var loupeImages: [CGImage?] = Array(repeating: nil, count: screens.count)
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        proc.arguments = ["-x", "-t", "png"] + tmpPaths
+        if (try? proc.run()) != nil {
+            proc.waitUntilExit()
+            if proc.terminationStatus == 0 {
+                for (i, p) in tmpPaths.enumerated() {
+                    if let cg = loadCGImage(path: p), imageHasVisibleContent(cg) {
+                        loupeImages[i] = cg
+                    }
+                }
+            }
+        }
+        for p in tmpPaths {
+            try? FileManager.default.removeItem(atPath: p)
+        }
+
+        let primaryTop = screens[0].frame.maxY
+        let coord = CaptureCoordinator(outPath: outPath, primaryTop: primaryTop)
+        self.coordinator = coord
+
+        let cursorLoc = NSEvent.mouseLocation
+        var keyWin: CaptureWindow? = nil
+
+        for (idx, screen) in screens.enumerated() {
+            let win = CaptureWindow(
+                contentRect: screen.frame,
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            win.level = .screenSaver
+            win.isOpaque = false
+            win.hasShadow = false
+            win.backgroundColor = .clear
+            win.ignoresMouseEvents = false
+            win.acceptsMouseMovedEvents = true
+            win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+            win.setFrame(screen.frame, display: true)
+
+            let view = CaptureOverlayView(
+                frame: CGRect(origin: .zero, size: screen.frame.size),
+                screen: screen,
+                loupeImage: loupeImages[idx],
+                coordinator: coord
+            )
+            if screen.frame.contains(cursorLoc) {
+                view.mouseInside = true
+                let localX = cursorLoc.x - screen.frame.minX
+                let localY = screen.frame.maxY - cursorLoc.y
+                view.mousePt = CGPoint(x: localX, y: localY)
+                keyWin = win
+            }
+            win.contentView = view
+            coord.windows.append(win)
+            coord.views.append(view)
+            win.orderFrontRegardless()
+        }
+
+        NSApp.activate(ignoringOtherApps: true)
+        (keyWin ?? coord.windows.first)?.makeKeyAndOrderFront(nil)
+        NSCursor.crosshair.set()
     }
 }
 
 func runInteractiveCapture(outPath: String) {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
-
-    let screens = NSScreen.screens
-    guard !screens.isEmpty else {
-        exit(3)
+    let delegate = CaptureAppDelegate(outPath: outPath)
+    app.delegate = delegate
+    withExtendedLifetime(delegate) {
+        app.run()
     }
-
-    // Synchronized multi-display lossless Retina snapshot via macOS screencapture
-    let ts = UInt64(Date().timeIntervalSince1970 * 1000)
-    let tmpDir = FileManager.default.temporaryDirectory
-    var tmpPaths: [String] = []
-    for i in 0..<screens.count {
-        tmpPaths.append(tmpDir.appendingPathComponent("helio_frozen_\(ts)_\(i).png").path)
-    }
-
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-    proc.arguments = ["-x", "-t", "png"] + tmpPaths
-    do {
-        try proc.run()
-        proc.waitUntilExit()
-    } catch {
-        exit(3)
-    }
-
-    var images: [CGImage] = []
-    for p in tmpPaths {
-        defer { try? FileManager.default.removeItem(atPath: p) }
-        if let img = loadCGImage(path: p) {
-            images.append(img)
-        }
-    }
-    guard images.count == screens.count else {
-        exit(3)
-    }
-
-    let coord = CaptureCoordinator(outPath: outPath)
-    let cursorLoc = NSEvent.mouseLocation
-    var keyWin: CaptureWindow? = nil
-
-    for (idx, screen) in screens.enumerated() {
-        let win = CaptureWindow(
-            contentRect: screen.frame,
-            styleMask: [.borderless],
-            backing: .buffered,
-            defer: false
-        )
-        win.level = .screenSaver
-        win.isOpaque = true
-        win.hasShadow = false
-        win.backgroundColor = .black
-        win.ignoresMouseEvents = false
-        win.acceptsMouseMovedEvents = true
-        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-        win.setFrame(screen.frame, display: true)
-
-        let view = CaptureOverlayView(
-            frame: CGRect(origin: .zero, size: screen.frame.size),
-            bgImage: images[idx],
-            coordinator: coord
-        )
-        if screen.frame.contains(cursorLoc) {
-            view.mouseInside = true
-            let localX = cursorLoc.x - screen.frame.minX
-            let localY = screen.frame.maxY - cursorLoc.y
-            view.mousePt = CGPoint(x: localX, y: localY)
-            keyWin = win
-        }
-        win.contentView = view
-        coord.windows.append(win)
-        coord.views.append(view)
-        win.orderFrontRegardless()
-    }
-
-    app.activate(ignoringOtherApps: true)
-    (keyWin ?? coord.windows.first)?.makeKeyAndOrderFront(nil)
-    NSCursor.crosshair.set()
-    app.run()
 }
 
 let args = CommandLine.arguments
