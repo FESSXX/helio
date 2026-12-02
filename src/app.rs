@@ -250,6 +250,7 @@ pub struct HelioApp {
     perm_screen_recording: bool,
     pending_toast: Option<String>,
     pending_auto_copy: Option<String>,
+    last_compact_height: f64,
 }
 
 impl HelioApp {
@@ -321,6 +322,7 @@ impl HelioApp {
             perm_screen_recording: macos::is_screen_recording_granted(),
             pending_toast: None,
             pending_auto_copy: None,
+            last_compact_height: 198.0,
         }
     }
 
@@ -346,9 +348,46 @@ impl HelioApp {
         self.config.save();
     }
 
+    fn desired_compact_height(&self) -> f64 {
+        if self.dict_card.is_some() {
+            return 332.0;
+        }
+        if self.gloss_open && (!self.gloss_items.is_empty() || !self.gloss_clauses.is_empty()) {
+            return 356.0;
+        }
+        let text = self.result.trim();
+        if text.is_empty() {
+            return 198.0;
+        }
+        // Estimate wrapped lines at ~348px inner width (CJK ~21 chars/line, Latin ~40 chars/line)
+        let mut lines: f64 = 0.0;
+        for para in text.lines() {
+            let mut units: f64 = 0.0;
+            for ch in para.chars() {
+                units += if ch.is_ascii() { 0.52 } else { 1.0 };
+            }
+            lines += (units / 21.0).ceil().max(1.0);
+        }
+        // Fixed chrome (grab 10 + header 34 + src 32 + footer 36 + paddings/dividers 44 = ~156)
+        (164.0 + lines * 26.0).clamp(196.0, 356.0)
+    }
+
+    fn sync_compact_bubble_height(&mut self) {
+        if self.display_mode != DisplayMode::Compact {
+            return;
+        }
+        let target = self.desired_compact_height();
+        if (target - self.last_compact_height).abs() >= 18.0 {
+            self.last_compact_height = target;
+            macos::resize_window_to(380.0, target, true);
+        }
+    }
+
     fn enter_editorial(&mut self) {
         let was_compact = self.display_mode == DisplayMode::Compact;
         self.display_mode = DisplayMode::Editorial;
+        macos::set_compact_window_chrome(false);
+        macos::set_compact_auto_dismiss(false);
         if was_compact {
             macos::resize_window_to(840.0, 600.0, self.config.always_on_top);
         }
@@ -358,8 +397,13 @@ impl HelioApp {
     fn enter_compact(&mut self) {
         let was_editorial = self.display_mode == DisplayMode::Editorial;
         self.display_mode = DisplayMode::Compact;
+        macos::set_compact_window_chrome(true);
+        macos::mark_compact_shown();
+        macos::set_compact_auto_dismiss(!self.config.always_on_top);
+        let h = self.desired_compact_height();
+        self.last_compact_height = h;
         if was_editorial {
-            macos::resize_window_to(420.0, 320.0, true);
+            macos::resize_window_to(380.0, h, true);
         } else {
             macos::set_window_floating(true);
         }
@@ -622,7 +666,10 @@ impl HelioApp {
                     self.source = text;
                     if self.config.hotkey_popup_mode == DisplayMode::Compact {
                         self.display_mode = DisplayMode::Compact;
-                        macos::snap_floating_near_cursor(420.0, 320.0);
+                        self.last_compact_height = 198.0;
+                        macos::set_compact_window_chrome(true);
+                        macos::set_compact_auto_dismiss(!self.config.always_on_top);
+                        macos::snap_floating_near_cursor(380.0, 198.0);
                     } else if self.display_mode != DisplayMode::Editorial {
                         self.enter_editorial();
                     }
@@ -2786,184 +2833,220 @@ impl HelioApp {
     }
 
     // =========================================================================
-    // COMPACT FLOATING SHELL (Native Blurred Liquid Glass + Floating Pure Translation Sheet)
+    // COMPACT FLOATING BUBBLE (Bob / Easydict-grade sleek flush popover)
     // =========================================================================
     fn render_compact_shell(&mut self, ui: &mut Ui<'_>) {
-        let lg = self.config.liquid_glass;
-        let glass = glass_tokens(self.palette);
+        let theme = ui.theme();
+        let starred = self.vocab.contains(self.source.trim());
 
-        ui.column().fill().children(|ui| {
-            // 28px dedicated macOS titlebar drag strip — keeps ALL clickable Compact controls 100% below titlebar hit-test!
+        ui.column().fill().bg_surface().children(|ui| {
+            // Subtle centered drag grabber pill (8px) — zero heavy desktop traffic-light chrome
             ui.row()
                 .w_fill()
-                .h(28)
-                .pl(78)
-                .pr(14)
+                .h(10)
+                .pt(4)
+                .justify_center()
                 .items_center()
                 .children(|ui| {
-                    ui.text("Helio").text_sm().font_semibold().muted();
-                });
-
-            // Floating white sheet housing Compact controls + translation (100% responsive clicks!)
-            ui.column().fill().px(10).pb(10).children(|ui| {
-                let sheet = ui.column().fill();
-                let sheet = if lg {
-                    sheet
-                        .bg(glass.sheet_bg)
-                        .rounded(18)
-                        .border(1.2, glass.sheet_rim)
-                        .shadow(22, 6, glass.sheet_shadow)
-                } else {
-                    sheet.bg_surface().rounded(14).bordered().shadow_sm()
-                };
-                sheet.children(|ui| {
                     ui.row()
-                        .w_fill()
-                        .h(42)
-                        .px(14)
-                        .items_center()
-                        .gap(4)
-                        .children(|ui| {
-                            self.render_lang_source_btn(ui);
-                            ui.text("→").text_sm().muted();
-                            self.render_lang_target_btn(ui);
-
-                            ui.spacer();
-
-                            let pin_btn = if self.config.always_on_top {
-                                ui.button("已置顶")
-                                    .icon(IconName::Pin)
-                                    .icon_only()
-                                    .primary()
-                                    .small()
-                                    .tooltip("取消置顶")
-                            } else {
-                                ui.button("钉住置顶")
-                                    .icon(IconName::Pin)
-                                    .icon_only()
-                                    .ghost()
-                                    .small()
-                                    .tooltip("钉住悬浮窗始终置顶")
-                            };
-                            if pin_btn.clicked() {
-                                self.config.always_on_top = !self.config.always_on_top;
-                                macos::set_window_floating(self.config.always_on_top);
-                                self.save_config();
-                                self.pending_toast = Some(if self.config.always_on_top {
-                                    String::from("已钉住窗口置顶")
-                                } else {
-                                    String::from("已取消窗口置顶")
-                                });
-                            }
-
-                            if self.dict_card.is_none() {
-                                let btn = if self.gloss_open {
-                                    ui.button("逐词").primary().small()
-                                } else {
-                                    ui.button("逐词").ghost().small()
-                                };
-                                if btn.clicked() {
-                                    self.gloss_open = !self.gloss_open;
-                                    if self.gloss_open {
-                                        self.start_gloss();
-                                    }
-                                }
-                            }
-
-                            if ui
-                                .button("复制")
-                                .icon(IconName::Copy)
-                                .icon_only()
-                                .ghost()
-                                .small()
-                                .tooltip("复制译文")
-                                .clicked()
-                            {
-                                if !self.result.trim().is_empty() {
-                                    ui.copy_text(&self.result);
-                                    self.pending_toast = Some(String::from("已复制译文"));
-                                }
-                            }
-
-                            let more = ui
-                                .button("更多")
-                                .icon(IconName::More)
-                                .icon_only()
-                                .ghost()
-                                .small()
-                                .tooltip("更多操作")
-                                .response();
-                            let starred = self.vocab.contains(self.source.trim());
-                            ui.dropdown_menu(&more).children(|ui| {
-                                if ui
-                                    .menu_item("替换原文 (粘贴回原应用)")
-                                    .icon(IconName::Replace)
-                                    .clicked()
-                                {
-                                    if !self.result.trim().is_empty() {
-                                        macos::replace_selection_with_text(&self.result);
-                                    }
-                                }
-                                if ui.menu_item("朗读原文").icon(IconName::Volume).clicked() {
-                                    self.speak(&self.source);
-                                }
-                                if ui
-                                    .menu_item(if starred { "取消收藏" } else { "收藏生词本" })
-                                    .icon(IconName::Star)
-                                    .clicked()
-                                {
-                                    self.toggle_star_current();
-                                }
-                                ui.menu_separator();
-                                if ui.menu_item("从剪贴板翻译").icon(IconName::Clipboard).clicked() {
-                                    if let Some(txt) = macos::read_clipboard_text() {
-                                        self.source = txt;
-                                        self.start_translation();
-                                    }
-                                }
-                                if ui.menu_item("截图原位翻译 (⌥S)").icon(IconName::Crop).clicked() {
-                                    self.enter_editorial();
-                                    self.trigger_screenshot_capture();
-                                }
-                                if ui.menu_item("展开完整精读视图").icon(IconName::Expand).clicked() {
-                                    self.enter_editorial();
-                                }
-                            });
-                        });
-
-                    ui.separator();
-
-                    let inline_compact_gloss = self.gloss_open
-                        && !self.gloss_items.is_empty()
-                        && self.dict_card.is_none();
-                    let preview = self.source.trim().replace('\n', " ");
-                    if inline_compact_gloss {
-                        ui.column()
-                            .w_fill()
-                            .px(20)
-                            .py(10)
-                            .children(|ui| {
-                                self.render_inline_source_gloss(ui, true);
-                            });
-                        ui.separator();
-                    } else if !preview.is_empty() {
-                        ui.row()
-                            .w_fill()
-                            .px(20)
-                            .pt(10)
-                            .pb(10)
-                            .gap(8)
-                            .items_center()
-                            .children(|ui| {
-                                ui.text(&preview).text_sm().muted().truncate();
-                            });
-                        ui.separator();
-                    }
-                    ui.scroll().fill().p(20).gap(14).children(|ui| {
-                        self.render_hero_translation(ui);
-                    });
+                        .w(30)
+                        .h(3)
+                        .rounded_full()
+                        .bg(theme.border_strong.alpha(0.65));
                 });
+
+            // Compact top bar: Language selector + Pin + Gloss + Expand
+            ui.row()
+                .w_fill()
+                .h(34)
+                .px(10)
+                .items_center()
+                .gap(4)
+                .children(|ui| {
+                    self.render_lang_source_btn(ui);
+                    ui.text("→").text_sm().muted();
+                    self.render_lang_target_btn(ui);
+
+                    ui.spacer();
+
+                    let pin_btn = if self.config.always_on_top {
+                        ui.button("已钉住")
+                            .icon(IconName::Pin)
+                            .icon_only()
+                            .primary()
+                            .small()
+                            .tooltip("已钉住置顶（点击取消后失焦自动收起）")
+                    } else {
+                        ui.button("钉住")
+                            .icon(IconName::Pin)
+                            .icon_only()
+                            .ghost()
+                            .small()
+                            .tooltip("钉住悬浮窗（点击外部不自动收起）")
+                    };
+                    if pin_btn.clicked() {
+                        self.config.always_on_top = !self.config.always_on_top;
+                        macos::set_window_floating(true);
+                        macos::set_compact_auto_dismiss(!self.config.always_on_top);
+                        self.save_config();
+                        self.pending_toast = Some(if self.config.always_on_top {
+                            String::from("已钉住气泡（点击外部不收起）")
+                        } else {
+                            String::from("已取消钉住（点击外部自动收起）")
+                        });
+                    }
+
+                    if self.dict_card.is_none() {
+                        let btn = if self.gloss_open {
+                            ui.button("逐词").primary().small()
+                        } else {
+                            ui.button("逐词").ghost().small()
+                        };
+                        if btn.clicked() {
+                            self.gloss_open = !self.gloss_open;
+                            if self.gloss_open {
+                                self.start_gloss();
+                            }
+                        }
+                    }
+
+                    if ui
+                        .button("展开")
+                        .icon(IconName::Expand)
+                        .icon_only()
+                        .ghost()
+                        .small()
+                        .tooltip("展开完整精读视图")
+                        .clicked()
+                    {
+                        self.enter_editorial();
+                    }
+                });
+
+            ui.separator();
+
+            // Slim source preview or interactive hover-highlight gloss chips
+            let inline_compact_gloss =
+                self.gloss_open && !self.gloss_items.is_empty() && self.dict_card.is_none();
+            let preview = self.source.trim().replace('\n', " ");
+            if inline_compact_gloss {
+                ui.column().w_fill().px(14).py(8).children(|ui| {
+                    self.render_inline_source_gloss(ui, true);
+                });
+                ui.separator();
+            } else if !preview.is_empty() {
+                ui.row()
+                    .w_fill()
+                    .px(14)
+                    .py(6)
+                    .gap(6)
+                    .items_center()
+                    .children(|ui| {
+                        ui.text(&preview).text_sm().muted().truncate();
+                    });
+                ui.separator();
+            }
+
+            // Translation body (auto-sized height, scrollable when long)
+            ui.scroll().fill().px(14).py(10).gap(10).children(|ui| {
+                self.render_hero_translation(ui);
             });
+
+            ui.separator();
+
+            // Direct compact quick-action footer (Speak / Star / Replace / Copy / More)
+            ui.row()
+                .w_fill()
+                .h(36)
+                .px(10)
+                .items_center()
+                .gap(4)
+                .children(|ui| {
+                    if ui
+                        .button("朗读")
+                        .icon(IconName::Volume)
+                        .icon_only()
+                        .ghost()
+                        .small()
+                        .tooltip("离线朗读原文")
+                        .clicked()
+                    {
+                        self.speak(&self.source);
+                    }
+
+                    if ui
+                        .button(if starred { "★" } else { "☆" })
+                        .ghost()
+                        .small()
+                        .tooltip(if starred { "取消收藏" } else { "收藏到生词本" })
+                        .clicked()
+                    {
+                        self.toggle_star_current();
+                    }
+
+                    if ui
+                        .button("替换")
+                        .icon(IconName::Replace)
+                        .ghost()
+                        .small()
+                        .tooltip("将译文直接粘贴替换原应用选中文本")
+                        .clicked()
+                    {
+                        if !self.result.trim().is_empty() {
+                            macos::replace_selection_with_text(&self.result);
+                        }
+                    }
+
+                    ui.spacer();
+
+                    let more = ui
+                        .button("更多")
+                        .icon(IconName::More)
+                        .icon_only()
+                        .ghost()
+                        .small()
+                        .tooltip("更多功能")
+                        .response();
+                    ui.dropdown_menu(&more).children(|ui| {
+                        if ui.menu_item("朗读译文").icon(IconName::Volume).clicked() {
+                            if !self.result.trim().is_empty() {
+                                self.speak(&self.result);
+                            }
+                        }
+                        if ui
+                            .menu_item("从剪贴板翻译")
+                            .icon(IconName::Clipboard)
+                            .clicked()
+                        {
+                            if let Some(txt) = macos::read_clipboard_text() {
+                                self.source = txt;
+                                self.start_translation();
+                            }
+                        }
+                        if ui
+                            .menu_item("截图原位翻译 (⌥S)")
+                            .icon(IconName::Crop)
+                            .clicked()
+                        {
+                            self.enter_editorial();
+                            self.trigger_screenshot_capture();
+                        }
+                    });
+
+                    if ui
+                        .button("复制")
+                        .icon(IconName::Copy)
+                        .ghost()
+                        .small()
+                        .tooltip("复制译文 (⌘⇧C)")
+                        .clicked()
+                    {
+                        if !self.result.trim().is_empty() {
+                            ui.copy_text(&self.result);
+                            self.pending_toast = Some(String::from("已复制译文"));
+                        }
+                    }
+                });
         });
     }
 
@@ -3029,13 +3112,19 @@ impl App for HelioApp {
         }
         if !self.floating_applied {
             if self.display_mode == DisplayMode::Compact {
-                macos::resize_window_to(420.0, 320.0, true);
+                macos::set_compact_window_chrome(true);
+                macos::mark_compact_shown();
+                macos::set_compact_auto_dismiss(!self.config.always_on_top);
+                let h = self.desired_compact_height();
+                self.last_compact_height = h;
+                macos::resize_window_to(380.0, h, true);
             } else if self.config.always_on_top {
                 macos::set_window_floating(true);
             }
             self.floating_applied = true;
         }
         self.drain_events();
+        self.sync_compact_bubble_height();
         self.handle_shortcuts(ui);
 
         if let Some(txt) = self.pending_auto_copy.take() {

@@ -388,6 +388,9 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
                     }
                     hide_panel_on_main();
                 }
+                if crate::macos::should_auto_dismiss_compact() {
+                    crate::macos::hide_windows_to_background();
+                }
                 if !ENABLED.load(Ordering::Relaxed) {
                     return;
                 }
@@ -404,7 +407,15 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
                     }
                 }
             }
-            NSEventType::RightMouseDown | NSEventType::ScrollWheel | NSEventType::KeyDown => {
+            NSEventType::RightMouseDown => {
+                if BADGE_VISIBLE.load(Ordering::SeqCst) {
+                    hide_panel_on_main();
+                }
+                if crate::macos::should_auto_dismiss_compact() {
+                    crate::macos::hide_windows_to_background();
+                }
+            }
+            NSEventType::ScrollWheel | NSEventType::KeyDown => {
                 if BADGE_VISIBLE.load(Ordering::SeqCst) {
                     hide_panel_on_main();
                 }

@@ -39,7 +39,7 @@ fn main() -> Result<(), cpui::Error> {
 
     let mut options = Options::new("Helio")
         .size(840, 600)
-        .min_size(380, 260)
+        .min_size(340, 172)
         .locale(Locale::zh_cn())
         .appearance(appearance)
         .themes(light, dark);

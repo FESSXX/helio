@@ -1,9 +1,74 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static COMPACT_AUTO_DISMISS: AtomicBool = AtomicBool::new(false);
+static COMPACT_SHOWN_AT_MS: AtomicU64 = AtomicU64::new(0);
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Enable/disable click-outside auto-hide for the unpinned Compact floating translation bubble.
+pub fn set_compact_auto_dismiss(enabled: bool) {
+    COMPACT_AUTO_DISMISS.store(enabled, Ordering::Relaxed);
+}
+
+/// Record the timestamp when the Compact bubble was popped open so the opening click itself
+/// never accidentally auto-dismisses it within the 400ms grace period.
+pub fn mark_compact_shown() {
+    COMPACT_SHOWN_AT_MS.store(now_epoch_ms(), Ordering::Relaxed);
+}
+
+/// Returns true when an outside click should auto-hide Helio's unpinned Compact floating bubble.
+pub fn should_auto_dismiss_compact() -> bool {
+    if !COMPACT_AUTO_DISMISS.load(Ordering::Relaxed) {
+        return false;
+    }
+    let shown_at = COMPACT_SHOWN_AT_MS.load(Ordering::Relaxed);
+    if now_epoch_ms().saturating_sub(shown_at) < 420 {
+        return false;
+    }
+    is_any_window_visible()
+}
+
+/// Toggle lightweight popover chrome for Compact mode (hide red/yellow/green traffic lights &
+/// allow dragging anywhere on empty card background) vs. full Editorial window chrome.
+#[cfg(target_os = "macos")]
+pub fn set_compact_window_chrome(compact: bool) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSWindowButton, NSWindowStyleMask};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    for win in app.windows().iter() {
+        if !win.styleMask().contains(NSWindowStyleMask::Titled) {
+            continue;
+        }
+        for btn_kind in [
+            NSWindowButton::CloseButton,
+            NSWindowButton::MiniaturizeButton,
+            NSWindowButton::ZoomButton,
+        ] {
+            if let Some(btn) = win.standardWindowButton(btn_kind) {
+                btn.setHidden(compact);
+            }
+        }
+        win.setMovableByWindowBackground(compact);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_compact_window_chrome(_compact: bool) {}
 
 /// Turn every Helio NSWindow into a clean transparent-titlebar Full-Size Content View window.
 /// Deliberately avoids attaching a dummy empty `NSToolbar` (which on macOS 26/27 expands the system
@@ -314,6 +379,8 @@ pub fn snap_floating_near_cursor(width: f64, height: f64) {
     }
 
     let rect = NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
+    set_compact_window_chrome(true);
+    mark_compact_shown();
     for win in app.windows().iter() {
         if !win.styleMask().contains(NSWindowStyleMask::Titled) {
             continue;
@@ -329,8 +396,8 @@ pub fn snap_floating_near_cursor(width: f64, height: f64) {
 #[cfg(not(target_os = "macos"))]
 pub fn snap_floating_near_cursor(_width: f64, _height: f64) {}
 
-/// Thread-safe helper: dispatch `snap_floating_near_cursor(420, 320)` onto macOS's main queue
-/// so a background-hidden Helio pops right beside the cursor on `⌥D` before CPUI redraws!
+/// Thread-safe helper: dispatch `snap_floating_near_cursor(380, 198)` onto macOS's main queue
+/// so a background-hidden Helio pops right beside the cursor on `⌥D` or floating-icon click!
 #[cfg(target_os = "macos")]
 pub fn snap_floating_near_cursor_async() {
     use std::ffi::c_void;
@@ -345,7 +412,7 @@ pub fn snap_floating_near_cursor_async() {
     }
 
     extern "C" fn work(_: *mut c_void) {
-        snap_floating_near_cursor(420.0, 320.0);
+        snap_floating_near_cursor(380.0, 198.0);
     }
 
     unsafe {
