@@ -7,15 +7,67 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 pub const DEFAULT_API_BASE: &str = "https://index-translate.bilibili.com/v1";
+pub const GOOGLE_FREE_API_BASE: &str = "builtin://google-free";
+pub const MYMEMORY_FREE_API_BASE: &str = "builtin://mymemory-free";
+
 pub const ZHIPU_API_BASE: &str = "https://open.bigmodel.cn/api/paas/v4";
 pub const ZHIPU_DEFAULT_TEXT_MODEL: &str = "glm-4.7-flash";
 pub const ZHIPU_DEFAULT_VISION_MODEL: &str = "glm-4.6v-flash";
 pub const ZHIPU_API_KEYS_URL: &str = "https://open.bigmodel.cn/usercenter/apikeys";
 
+pub const SILICONFLOW_API_BASE: &str = "https://api.siliconflow.cn/v1";
+pub const SILICONFLOW_DEFAULT_MODEL: &str = "Qwen/Qwen2.5-7B-Instruct";
+pub const SILICONFLOW_KEYS_URL: &str = "https://cloud.siliconflow.cn/account/ak";
+
+pub const MODELSCOPE_API_BASE: &str = "https://api-inference.modelscope.cn/v1";
+pub const MODELSCOPE_DEFAULT_MODEL: &str = "Qwen/Qwen2.5-72B-Instruct";
+pub const MODELSCOPE_KEYS_URL: &str = "https://modelscope.cn/my/myaccesstoken";
+
+pub const GROQ_API_BASE: &str = "https://api.groq.com/openai/v1";
+pub const GROQ_DEFAULT_MODEL: &str = "llama-3.3-70b-versatile";
+pub const GROQ_KEYS_URL: &str = "https://console.groq.com/keys";
+
+pub const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
+pub const GEMINI_DEFAULT_MODEL: &str = "gemini-2.5-flash";
+pub const GEMINI_KEYS_URL: &str = "https://aistudio.google.com/apikey";
+
+pub const OPENROUTER_API_BASE: &str = "https://openrouter.ai/api/v1";
+pub const OPENROUTER_DEFAULT_MODEL: &str = "openrouter/free";
+pub const OPENROUTER_KEYS_URL: &str = "https://openrouter.ai/settings/keys";
+
 pub const ZHIPU_FREE_MODELS: [&str; 3] = [
     "glm-4.7-flash",
     "glm-4-flash-250414",
     "glm-4-flash",
+];
+
+pub const SILICONFLOW_FREE_MODELS: [&str; 3] = [
+    "Qwen/Qwen2.5-7B-Instruct",
+    "Qwen/Qwen3-8B",
+    "THUDM/glm-4-9b-chat",
+];
+
+pub const MODELSCOPE_FREE_MODELS: [&str; 3] = [
+    "Qwen/Qwen2.5-72B-Instruct",
+    "Qwen/Qwen3-32B",
+    "deepseek-ai/DeepSeek-V3",
+];
+
+pub const GROQ_FREE_MODELS: [&str; 3] = [
+    "llama-3.3-70b-versatile",
+    "qwen/qwen3-32b",
+    "llama-3.1-8b-instant",
+];
+
+pub const GEMINI_FREE_MODELS: [&str; 2] = [
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+];
+
+pub const OPENROUTER_FREE_MODELS: [&str; 3] = [
+    "openrouter/free",
+    "google/gemma-3-27b-it:free",
+    "deepseek/deepseek-r1-0528:free",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -407,6 +459,206 @@ fn is_zhipu_endpoint(api_base: &str) -> bool {
     api_base.to_ascii_lowercase().contains("bigmodel.cn")
 }
 
+fn is_builtin_non_llm(api_base: &str) -> bool {
+    api_base == GOOGLE_FREE_API_BASE || api_base == MYMEMORY_FREE_API_BASE
+}
+
+fn required_key_hint(api_base: &str) -> Option<&'static str> {
+    let low = api_base.to_ascii_lowercase();
+    if low.contains("bigmodel.cn") {
+        Some("请先在设置中填写智谱 API Key（可在设置页一键跳转免费获取）")
+    } else if low.contains("siliconflow.cn") {
+        Some("请先在设置中填写硅基流动 API Key（可在设置页一键跳转免费获取）")
+    } else if low.contains("modelscope.cn") {
+        Some("请先在设置中填写魔搭 ModelScope Token（可在设置页一键跳转免费获取）")
+    } else if low.contains("groq.com") {
+        Some("请先在设置中填写 Groq API Key（可在设置页一键跳转免费获取）")
+    } else if low.contains("generativelanguage.googleapis.com") {
+        Some("请先在设置中填写 Google Gemini API Key（可在设置页一键跳转免费获取）")
+    } else if low.contains("openrouter.ai") {
+        Some("请先在设置中填写 OpenRouter API Key（可在设置页一键跳转免费获取）")
+    } else {
+        None
+    }
+}
+
+fn google_lang_code(lang: LangCode) -> &'static str {
+    match lang {
+        LangCode::Auto => "auto",
+        LangCode::Zh => "zh-CN",
+        LangCode::En => "en",
+        LangCode::Ja => "ja",
+        LangCode::Ko => "ko",
+        LangCode::Fr => "fr",
+        LangCode::De => "de",
+    }
+}
+
+fn mymemory_lang_code(lang: LangCode) -> &'static str {
+    match lang {
+        LangCode::Auto | LangCode::En => "en",
+        LangCode::Zh => "zh-CN",
+        LangCode::Ja => "ja",
+        LangCode::Ko => "ko",
+        LangCode::Fr => "fr",
+        LangCode::De => "de",
+    }
+}
+
+/// Parse Google GTX JSON array `[[["translated","orig",...], ...], ...]`.
+fn parse_google_gtx_json(v: &Value) -> Option<String> {
+    let arr = v.get(0)?.as_array()?;
+    let mut out = String::new();
+    for seg in arr {
+        if let Some(piece) = seg.get(0).and_then(|s| s.as_str()) {
+            out.push_str(piece);
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Keyless Google Translate (GTX primary + dict-chrome-ex automatic fallback).
+async fn translate_google_free(
+    client: &Client,
+    text: &str,
+    source_lang: LangCode,
+    target_lang: LangCode,
+) -> Result<String, String> {
+    let sl = google_lang_code(source_lang);
+    let tl = google_lang_code(target_lang);
+
+    // Primary: translate.googleapis.com/translate_a/single?client=gtx
+    let resp = client
+        .get("https://translate.googleapis.com/translate_a/single")
+        .query(&[
+            ("client", "gtx"),
+            ("sl", sl),
+            ("tl", tl),
+            ("dt", "t"),
+            ("q", text),
+        ])
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await;
+
+    if let Ok(r) = resp {
+        if r.status().is_success() {
+            if let Ok(v) = r.json::<Value>().await {
+                if let Some(out) = parse_google_gtx_json(&v) {
+                    return Ok(out);
+                }
+            }
+        }
+    }
+
+    // Fallback: clients5.google.com/translate_a/t?client=dict-chrome-ex
+    let resp2 = client
+        .get("https://clients5.google.com/translate_a/t")
+        .query(&[
+            ("client", "dict-chrome-ex"),
+            ("sl", sl),
+            ("tl", tl),
+            ("q", text),
+        ])
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await
+        .map_err(|e| format!("Google 翻译网络请求失败（国内环境可能需要网络代理）: {e}"))?;
+
+    if !resp2.status().is_success() {
+        return Err(format!("Google 翻译返回错误 ({})", resp2.status()));
+    }
+    let v2: Value = resp2
+        .json()
+        .await
+        .map_err(|e| format!("解析 Google 翻译响应失败: {e}"))?;
+    // `dict-chrome-ex` returns either `[["translated", "en"]]` (when sl=auto) or `["translated"]`
+    if let Some(arr) = v2.as_array() {
+        let mut out = String::new();
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                out.push_str(s);
+            } else if let Some(s) = item.get(0).and_then(|x| x.as_str()) {
+                out.push_str(s);
+            }
+        }
+        let trimmed = out.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    Err(String::from("Google 翻译未返回有效译文"))
+}
+
+/// Keyless MyMemory public translation memory API (5,000 chars/day anonymous, works directly in CN).
+async fn translate_mymemory_free(
+    client: &Client,
+    text: &str,
+    source_lang: LangCode,
+    target_lang: LangCode,
+) -> Result<String, String> {
+    let eff_src = if source_lang == LangCode::Auto {
+        detect_language(text)
+    } else {
+        source_lang
+    };
+    let pair = format!("{}|{}", mymemory_lang_code(eff_src), mymemory_lang_code(target_lang));
+
+    // MyMemory single GET query caps around ~500 bytes cleanly; translate paragraph-by-paragraph for longer inputs.
+    let mut parts_out = Vec::new();
+    for para in text.split('\n') {
+        let p = para.trim();
+        if p.is_empty() {
+            parts_out.push(String::new());
+            continue;
+        }
+        let resp = client
+            .get("https://api.mymemory.translated.net/get")
+            .query(&[("q", p), ("langpair", pair.as_str())])
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| format!("MyMemory 请求失败: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("MyMemory API 错误 ({})", resp.status()));
+        }
+        let v: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("解析 MyMemory 响应失败: {e}"))?;
+        let status = v
+            .get("responseStatus")
+            .and_then(|s| s.as_i64())
+            .unwrap_or(200);
+        if status != 200 {
+            let details = v
+                .get("responseDetails")
+                .and_then(|s| s.as_str())
+                .unwrap_or("配额已达上限或语言对不支持");
+            return Err(format!("MyMemory 错误 ({status}): {details}"));
+        }
+        let tr = v
+            .pointer("/responseData/translatedText")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        parts_out.push(tr);
+    }
+
+    let joined = parts_out.join("\n").trim().to_string();
+    if joined.is_empty() {
+        Err(String::from("MyMemory 未返回有效译文"))
+    } else {
+        Ok(joined)
+    }
+}
+
 fn is_index_translate_endpoint(api_base: &str, model: &str) -> bool {
     let base = api_base.trim();
     base.is_empty()
@@ -451,18 +703,23 @@ fn build_chat_payload(
             obj.insert("thinking".into(), json!({ "type": "disabled" }));
         }
     } else {
-        // Disable slow hidden chain-of-thought on DashScope / Bailian / DeepSeek / Qwen hybrid-thinking
-        // models (saves 5-12s of reasoning_content per call!) while keeping strict OpenAI/Claude/Gemini
-        // schemas completely untouched.
+        // Disable slow hidden chain-of-thought on DashScope / Bailian / DeepSeek / Qwen / SiliconFlow / ModelScope
+        // hybrid-thinking models (saves 5-12s of reasoning_content per call!) while keeping strict OpenAI / Groq /
+        // Gemini / OpenRouter schemas completely untouched (those gateways reject unknown `enable_thinking` fields).
         let low_model = model.to_ascii_lowercase();
         let low_base = api_base.to_ascii_lowercase();
-        let is_hybrid_thinking = low_model.contains("deepseek")
-            || low_model.contains("qwen")
-            || low_model.contains("bailian")
-            || low_model.contains("qwq")
-            || low_model.contains("kimi")
-            || low_model.contains("hunyuan")
-            || low_base.contains("dashscope");
+        let is_strict_gateway = low_base.contains("openai.com")
+            || low_base.contains("groq.com")
+            || low_base.contains("googleapis.com")
+            || low_base.contains("openrouter.ai");
+        let is_hybrid_thinking = !is_strict_gateway
+            && (low_model.contains("deepseek")
+                || low_model.contains("qwen")
+                || low_model.contains("bailian")
+                || low_model.contains("qwq")
+                || low_model.contains("kimi")
+                || low_model.contains("hunyuan")
+                || low_base.contains("dashscope"));
         if is_hybrid_thinking {
             obj.insert("enable_thinking".into(), json!(false));
         }
@@ -594,17 +851,29 @@ async fn request_chat_text(
     Err(format!("{label}请求重试后仍失败"))
 }
 
-/// Stream text translation over SSE from Index-Translate, Zhipu BigModel Flash, or any OpenAI-compatible API.
+/// Stream text translation over SSE from Index-Translate, keyless Google/MyMemory, Zhipu/SiliconFlow/
+/// ModelScope/Groq/Gemini/OpenRouter free tiers, or any OpenAI-compatible API.
 pub async fn stream_translate<F>(req: TranslateRequest, mut on_chunk: F) -> Result<String, String>
 where
     F: FnMut(&str),
 {
-    if is_zhipu_endpoint(&req.api_base) && req.api_key.trim().is_empty() {
-        return Err(String::from(
-            "请先在设置中填写智谱 API Key（可在 open.bigmodel.cn 免费获取）",
-        ));
-    }
     let client = make_client()?;
+    if req.api_base == GOOGLE_FREE_API_BASE {
+        let out = translate_google_free(&client, &req.text, req.source_lang, req.target_lang).await?;
+        on_chunk(&out);
+        return Ok(out);
+    }
+    if req.api_base == MYMEMORY_FREE_API_BASE {
+        let out =
+            translate_mymemory_free(&client, &req.text, req.source_lang, req.target_lang).await?;
+        on_chunk(&out);
+        return Ok(out);
+    }
+    if req.api_key.trim().is_empty() {
+        if let Some(hint) = required_key_hint(&req.api_base) {
+            return Err(hint.to_string());
+        }
+    }
     let relevant_terms = parse_relevant_glossary_terms(&req.glossary, &req.text);
     let has_constraints = !relevant_terms.is_empty() || !req.instruction.trim().is_empty();
     let model = if !req.model_override.trim().is_empty() {
@@ -949,17 +1218,27 @@ where
     parser.finish(&mut on_chunk)
 }
 
-/// Quick connectivity & latency probe against the configured OpenAI-compatible endpoint.
+/// Quick connectivity & latency probe against the configured translation provider.
 pub async fn test_api_connection(
     api_base: &str,
     api_key: &str,
     model_override: &str,
 ) -> Result<u128, String> {
-    if is_zhipu_endpoint(api_base) && api_key.trim().is_empty() {
-        return Err(String::from("请先填写智谱 API Key（可在 open.bigmodel.cn 免费获取）"));
-    }
     let client = make_client()?;
     let start = std::time::Instant::now();
+    if api_base == GOOGLE_FREE_API_BASE {
+        let _ = translate_google_free(&client, "Hello", LangCode::En, LangCode::Zh).await?;
+        return Ok(start.elapsed().as_millis());
+    }
+    if api_base == MYMEMORY_FREE_API_BASE {
+        let _ = translate_mymemory_free(&client, "Hello", LangCode::En, LangCode::Zh).await?;
+        return Ok(start.elapsed().as_millis());
+    }
+    if api_key.trim().is_empty() {
+        if let Some(hint) = required_key_hint(api_base) {
+            return Err(hint.to_string());
+        }
+    }
     let model = if !model_override.trim().is_empty() {
         model_override.trim()
     } else if is_zhipu_endpoint(api_base) {
@@ -1067,8 +1346,16 @@ pub async fn stream_word_gloss<F>(
 where
     F: FnMut(GlossStreamDelta),
 {
-    if is_zhipu_endpoint(api_base) && api_key.trim().is_empty() {
-        return Err(String::from("请先在设置中填写智谱 API Key"));
+    // Non-LLM keyless translators (Google/MyMemory) seamlessly borrow keyless Bilibili Index-Translate for word gloss!
+    let (api_base, api_key, model_override) = if is_builtin_non_llm(api_base) {
+        (DEFAULT_API_BASE, "", "")
+    } else {
+        (api_base, api_key, model_override)
+    };
+    if api_key.trim().is_empty() {
+        if let Some(hint) = required_key_hint(api_base) {
+            return Err(hint.to_string());
+        }
     }
     let client = make_client()?;
     let reading_hint = if detect_language(text) == LangCode::Ja {
@@ -1443,8 +1730,16 @@ pub async fn fetch_dict_card(
         }
     }
 
-    if is_zhipu_endpoint(api_base) && api_key.trim().is_empty() {
-        return Err(String::from("请先在设置中填写智谱 API Key"));
+    // Non-LLM keyless translators seamlessly borrow keyless Bilibili Index-Translate for AI dictionary fallback
+    let (api_base, api_key, model_override) = if is_builtin_non_llm(api_base) {
+        (DEFAULT_API_BASE, "", "")
+    } else {
+        (api_base, api_key, model_override)
+    };
+    if api_key.trim().is_empty() {
+        if let Some(hint) = required_key_hint(api_base) {
+            return Err(hint.to_string());
+        }
     }
     let prompt = format!(
         "请作为精简词典解析单词 \"{word}\"，目标释义语言为{tgt}。\n\
@@ -1806,12 +2101,20 @@ mod tests {
         let ds = build_chat_payload(
             "http://127.0.0.1:3425/v1",
             "bailian-token-plan/deepseek-v4.1-flash-1017",
-            msgs,
+            msgs.clone(),
             0.0,
             64,
             true,
         );
         assert_eq!(ds.get("enable_thinking"), Some(&json!(false)));
+
+        // Strict OpenAI gateways like Groq must NOT receive unsupported `enable_thinking` field
+        let groq = build_chat_payload(GROQ_API_BASE, "qwen/qwen3-32b", msgs, 0.0, 64, true);
+        assert!(groq.get("enable_thinking").is_none());
+
+        // Google GTX JSON parser joins multi-sentence segments cleanly
+        let gtx = json!([[["你好，", "Hello, "], ["世界。", "world."]], null, "en"]);
+        assert_eq!(parse_google_gtx_json(&gtx).as_deref(), Some("你好，世界。"));
     }
 
     #[test]

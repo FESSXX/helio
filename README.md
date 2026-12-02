@@ -28,8 +28,10 @@ Lightweight native macOS **selection, screenshot OCR, and document translator** 
   - **Word (`.docx`)**: Pure-Rust XML `<w:t>` run rewriting preserves 100% of original styles, fonts, tables, and embedded images.
   - **Subtitles (`.srt` / `.vtt`)**: Preserves cue numbering and timestamps verbatim for bilingual or target-only subtitles.
   - **PDF**: Reuses macOS native `PDFKit` (zero extra binary bloat) with smart hyphenation & paragraph reflow, exporting clean bilingual or target-only Markdown.
-- **Flexible Engines, TTS & Local Persistence**:
-  - Supports **Bilibili Index-Translate**, **Zhipu BigModel Free**, and **Custom OpenAI-compatible** providers; includes offline macOS `say` TTS, OpenAI TTS, glossary presets, translation history (`⌘3`), and vocabulary book (`⌘4`) stored locally in `~/.config/helio/`.
+- **Flexible Free Engines, TTS & Local Persistence**:
+  - **Free · No API Key**: **Bilibili Index-Translate** (default), **Google Translate** (GTX + fallback), **MyMemory** (5,000 chars/day), plus **Youdao** keyless dictionary card.
+  - **Free Tier · Own API Key (one-click signup links in Settings)**: **Zhipu BigModel** (`glm-4.7-flash`), **SiliconFlow** (`Qwen2.5-7B` / `Qwen3-8B`), **ModelScope** (~2,000 calls/day, `Qwen2.5-72B` / `DeepSeek-V3`), **Groq LPU** (`llama-3.3-70b-versatile`), **Google Gemini** (`gemini-2.5-flash`), **OpenRouter** (`openrouter/free`), plus **Custom OpenAI-compatible** endpoints.
+  - Includes offline macOS `say` TTS, OpenAI TTS, glossary presets, translation history (`⌘3`), and vocabulary book (`⌘4`) stored locally in `~/.config/helio/`.
 
 ## Shortcuts
 

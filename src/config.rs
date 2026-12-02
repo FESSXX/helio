@@ -1,36 +1,185 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
 use crate::app::{DisplayMode, TranslateStyle};
 use crate::theme::{Density, PaletteId};
 use crate::translate::{
-    DEFAULT_API_BASE, ModelChoice, ZHIPU_DEFAULT_TEXT_MODEL,
+    DEFAULT_API_BASE, GEMINI_API_BASE, GEMINI_DEFAULT_MODEL, GEMINI_FREE_MODELS, GEMINI_KEYS_URL,
+    GOOGLE_FREE_API_BASE, GROQ_API_BASE, GROQ_DEFAULT_MODEL, GROQ_FREE_MODELS, GROQ_KEYS_URL,
+    MODELSCOPE_API_BASE, MODELSCOPE_DEFAULT_MODEL, MODELSCOPE_FREE_MODELS, MODELSCOPE_KEYS_URL,
+    MYMEMORY_FREE_API_BASE, ModelChoice, OPENROUTER_API_BASE, OPENROUTER_DEFAULT_MODEL,
+    OPENROUTER_FREE_MODELS, OPENROUTER_KEYS_URL, SILICONFLOW_API_BASE, SILICONFLOW_DEFAULT_MODEL,
+    SILICONFLOW_FREE_MODELS, SILICONFLOW_KEYS_URL, ZHIPU_API_BASE, ZHIPU_API_KEYS_URL,
+    ZHIPU_DEFAULT_TEXT_MODEL, ZHIPU_FREE_MODELS,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum TranslateProvider {
+    // --- Free · No API Key Required ---
     #[default]
     BilibiliIndex,
+    GoogleFree,
+    MyMemoryFree,
+    // --- Free Tier · Own API Key Required (with quick-jump link) ---
     ZhipuFree,
+    SiliconFlowFree,
+    ModelScopeFree,
+    GroqFree,
+    GeminiFree,
+    OpenRouterFree,
+    // --- Custom OpenAI-Compatible Endpoint ---
     CustomOpenAi,
 }
 
 impl TranslateProvider {
-    pub const ALL: [(TranslateProvider, &'static str); 3] = [
-        (
-            TranslateProvider::BilibiliIndex,
-            "B 站 Index-Translate（免费免 Key 直连）",
-        ),
-        (
-            TranslateProvider::ZhipuFree,
-            "智谱 BigModel 免费 Flash（需免费 API Key）",
-        ),
-        (
-            TranslateProvider::CustomOpenAi,
-            "自定义 OpenAI 兼容接口",
-        ),
+    pub const KEYLESS_GROUP: [(TranslateProvider, &'static str); 3] = [
+        (TranslateProvider::BilibiliIndex, "B站 Index-Translate"),
+        (TranslateProvider::GoogleFree, "Google 翻译"),
+        (TranslateProvider::MyMemoryFree, "MyMemory"),
     ];
+
+    pub const FREE_KEY_GROUP: [(TranslateProvider, &'static str); 6] = [
+        (TranslateProvider::ZhipuFree, "智谱 BigModel"),
+        (TranslateProvider::SiliconFlowFree, "硅基流动"),
+        (TranslateProvider::ModelScopeFree, "魔搭 ModelScope"),
+        (TranslateProvider::GroqFree, "Groq LPU"),
+        (TranslateProvider::GeminiFree, "Google Gemini"),
+        (TranslateProvider::OpenRouterFree, "OpenRouter"),
+    ];
+
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Self::BilibiliIndex => "B站 Index-Translate",
+            Self::GoogleFree => "Google 翻译",
+            Self::MyMemoryFree => "MyMemory",
+            Self::ZhipuFree => "智谱 BigModel",
+            Self::SiliconFlowFree => "硅基流动 SiliconFlow",
+            Self::ModelScopeFree => "魔搭 ModelScope",
+            Self::GroqFree => "Groq LPU",
+            Self::GeminiFree => "Google Gemini",
+            Self::OpenRouterFree => "OpenRouter",
+            Self::CustomOpenAi => "自定义 OpenAI",
+        }
+    }
+
+    pub fn storage_key(self) -> &'static str {
+        match self {
+            Self::BilibiliIndex => "bilibili",
+            Self::GoogleFree => "google_free",
+            Self::MyMemoryFree => "mymemory_free",
+            Self::ZhipuFree => "zhipu",
+            Self::SiliconFlowFree => "siliconflow",
+            Self::ModelScopeFree => "modelscope",
+            Self::GroqFree => "groq",
+            Self::GeminiFree => "gemini",
+            Self::OpenRouterFree => "openrouter",
+            Self::CustomOpenAi => "custom",
+        }
+    }
+
+    pub fn is_keyless(self) -> bool {
+        matches!(self, Self::BilibiliIndex | Self::GoogleFree | Self::MyMemoryFree)
+    }
+
+    pub fn is_free_with_key(self) -> bool {
+        matches!(
+            self,
+            Self::ZhipuFree
+                | Self::SiliconFlowFree
+                | Self::ModelScopeFree
+                | Self::GroqFree
+                | Self::GeminiFree
+                | Self::OpenRouterFree
+        )
+    }
+
+    pub fn api_base_url(self) -> &'static str {
+        match self {
+            Self::BilibiliIndex => DEFAULT_API_BASE,
+            Self::GoogleFree => GOOGLE_FREE_API_BASE,
+            Self::MyMemoryFree => MYMEMORY_FREE_API_BASE,
+            Self::ZhipuFree => ZHIPU_API_BASE,
+            Self::SiliconFlowFree => SILICONFLOW_API_BASE,
+            Self::ModelScopeFree => MODELSCOPE_API_BASE,
+            Self::GroqFree => GROQ_API_BASE,
+            Self::GeminiFree => GEMINI_API_BASE,
+            Self::OpenRouterFree => OPENROUTER_API_BASE,
+            Self::CustomOpenAi => "",
+        }
+    }
+
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Self::ZhipuFree => ZHIPU_DEFAULT_TEXT_MODEL,
+            Self::SiliconFlowFree => SILICONFLOW_DEFAULT_MODEL,
+            Self::ModelScopeFree => MODELSCOPE_DEFAULT_MODEL,
+            Self::GroqFree => GROQ_DEFAULT_MODEL,
+            Self::GeminiFree => GEMINI_DEFAULT_MODEL,
+            Self::OpenRouterFree => OPENROUTER_DEFAULT_MODEL,
+            _ => "",
+        }
+    }
+
+    pub fn preset_models(self) -> &'static [&'static str] {
+        match self {
+            Self::ZhipuFree => &ZHIPU_FREE_MODELS,
+            Self::SiliconFlowFree => &SILICONFLOW_FREE_MODELS,
+            Self::ModelScopeFree => &MODELSCOPE_FREE_MODELS,
+            Self::GroqFree => &GROQ_FREE_MODELS,
+            Self::GeminiFree => &GEMINI_FREE_MODELS,
+            Self::OpenRouterFree => &OPENROUTER_FREE_MODELS,
+            _ => &[],
+        }
+    }
+
+    pub fn key_signup_url(self) -> Option<&'static str> {
+        match self {
+            Self::ZhipuFree => Some(ZHIPU_API_KEYS_URL),
+            Self::SiliconFlowFree => Some(SILICONFLOW_KEYS_URL),
+            Self::ModelScopeFree => Some(MODELSCOPE_KEYS_URL),
+            Self::GroqFree => Some(GROQ_KEYS_URL),
+            Self::GeminiFree => Some(GEMINI_KEYS_URL),
+            Self::OpenRouterFree => Some(OPENROUTER_KEYS_URL),
+            _ => None,
+        }
+    }
+
+    pub fn quota_summary(self) -> &'static str {
+        match self {
+            Self::BilibiliIndex => {
+                "免费 · 免 Key · 开箱即用（B 站开源大模型，全功能支持流式、风格约束与逐词精读）"
+            }
+            Self::GoogleFree => {
+                "免费 · 免 Key · 开箱即用（Google 公开 GTX 接口 + 自动回退，全语种高速；国内可能需代理；逐词精读自动复用免 Key 模型）"
+            }
+            Self::MyMemoryFree => {
+                "免费 · 免 Key · 开箱即用（欧洲开放翻译记忆库，国内可直连，免 Key 每日 5,000 字符；逐词精读自动复用免 Key 模型）"
+            }
+            Self::ZhipuFree => {
+                "免费 · 需自备 Key（智谱官方 Flash 档永久免费不限量，限 1 并发；自动关闭思考提速）"
+            }
+            Self::SiliconFlowFree => {
+                "免费 · 需自备 Key（硅基流动国内直连极快，Qwen2.5-7B / Qwen3-8B / GLM-4-9B 永久免费）"
+            }
+            Self::ModelScopeFree => {
+                "免费 · 需自备 Key（阿里魔搭社区实名后每日约 2,000 次免费调用，可用 Qwen2.5-72B / DeepSeek-V3）"
+            }
+            Self::GroqFree => {
+                "免费 · 需自备 Key（Groq LPU 超高速 300+ tok/s，无需绑卡，每日最高 14,400 次免费请求）"
+            }
+            Self::GeminiFree => {
+                "免费 · 需自备 Key（Google AI Studio 每日免费配额，Gemini 2.5 Flash 译文自然度极高）"
+            }
+            Self::OpenRouterFree => {
+                "免费 · 需自备 Key（OpenRouter 每日 50 次免费模型池调用，支持一键聚合多款开源大模型）"
+            }
+            Self::CustomOpenAi => {
+                "自定义任意 OpenAI 兼容 /v1 端点（DeepSeek、通义、本地 Ollama、自建中转网关等）"
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +247,8 @@ pub struct AppConfig {
     pub zhipu_api_key: String,
     pub zhipu_model: String,
     pub custom_model: String,
+    pub provider_keys: BTreeMap<String, String>,
+    pub provider_models: BTreeMap<String, String>,
     pub preset_rust_dev: bool,
     pub preset_ai_paper: bool,
     pub preset_jp_acg: bool,
@@ -139,6 +290,8 @@ impl Default for AppConfig {
             zhipu_api_key: String::new(),
             zhipu_model: ZHIPU_DEFAULT_TEXT_MODEL.to_string(),
             custom_model: String::new(),
+            provider_keys: BTreeMap::new(),
+            provider_models: BTreeMap::new(),
             preset_rust_dev: true,
             preset_ai_paper: false,
             preset_jp_acg: false,
@@ -180,6 +333,60 @@ impl AppConfig {
         }
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = fs::write(path, json);
+        }
+    }
+
+    pub fn provider_key(&self, p: TranslateProvider) -> String {
+        match p {
+            TranslateProvider::ZhipuFree => self.zhipu_api_key.trim().to_string(),
+            TranslateProvider::CustomOpenAi => self.api_key.trim().to_string(),
+            _ if p.is_free_with_key() => self
+                .provider_keys
+                .get(p.storage_key())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+
+    pub fn provider_key_mut(&mut self, p: TranslateProvider) -> &mut String {
+        match p {
+            TranslateProvider::ZhipuFree => &mut self.zhipu_api_key,
+            TranslateProvider::CustomOpenAi => &mut self.api_key,
+            _ => self
+                .provider_keys
+                .entry(p.storage_key().to_string())
+                .or_default(),
+        }
+    }
+
+    pub fn provider_model(&self, p: TranslateProvider) -> String {
+        let raw = match p {
+            TranslateProvider::ZhipuFree => self.zhipu_model.trim(),
+            TranslateProvider::CustomOpenAi => self.custom_model.trim(),
+            _ if p.is_free_with_key() => self
+                .provider_models
+                .get(p.storage_key())
+                .map(String::as_str)
+                .unwrap_or("")
+                .trim(),
+            _ => "",
+        };
+        if raw.is_empty() {
+            p.default_model().to_string()
+        } else {
+            raw.to_string()
+        }
+    }
+
+    pub fn provider_model_mut(&mut self, p: TranslateProvider) -> &mut String {
+        match p {
+            TranslateProvider::ZhipuFree => &mut self.zhipu_model,
+            TranslateProvider::CustomOpenAi => &mut self.custom_model,
+            _ => self
+                .provider_models
+                .entry(p.storage_key().to_string())
+                .or_insert_with(|| p.default_model().to_string()),
         }
     }
 

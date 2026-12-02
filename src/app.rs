@@ -20,8 +20,7 @@ use crate::selection_badge;
 use crate::theme::{Density, PaletteId, build_themes, glass_tokens, pos_badge_colors};
 use crate::translate::{
     ClauseItem, DEFAULT_API_BASE, DictCard, GlossAnalysis, GlossItem, GlossStreamDelta, LangCode,
-    ModelChoice, TranslateRequest, ZHIPU_API_BASE, ZHIPU_API_KEYS_URL, ZHIPU_DEFAULT_TEXT_MODEL,
-    ZHIPU_DEFAULT_VISION_MODEL, ZHIPU_FREE_MODELS, detect_language, fetch_dict_card,
+    ModelChoice, TranslateRequest, ZHIPU_DEFAULT_VISION_MODEL, detect_language, fetch_dict_card,
     is_single_word, smart_target_for, stream_translate, stream_translate_image, stream_word_gloss,
     test_api_connection,
 };
@@ -626,7 +625,8 @@ impl HelioApp {
     /// Resolve active translation engine `(api_base, api_key, text_model_override, default_vision_model)`
     /// based on `self.config.translate_provider`.
     fn active_engine(&self) -> (String, String, String, String) {
-        match self.config.translate_provider {
+        let p = self.config.translate_provider;
+        match p {
             TranslateProvider::BilibiliIndex => {
                 let base = if self.api_base.trim().is_empty() {
                     DEFAULT_API_BASE.to_string()
@@ -640,17 +640,29 @@ impl HelioApp {
                     String::from("Index-Translate-35B-A3B"),
                 )
             }
-            TranslateProvider::ZhipuFree => {
-                let model = if self.config.zhipu_model.trim().is_empty() {
-                    ZHIPU_DEFAULT_TEXT_MODEL.to_string()
-                } else {
-                    self.config.zhipu_model.trim().to_string()
-                };
+            TranslateProvider::GoogleFree | TranslateProvider::MyMemoryFree => (
+                p.api_base_url().to_string(),
+                String::new(),
+                p.short_name().to_string(),
+                String::from("Index-Translate-35B-A3B"),
+            ),
+            TranslateProvider::ZhipuFree => (
+                p.api_base_url().to_string(),
+                self.config.provider_key(p),
+                self.config.provider_model(p),
+                ZHIPU_DEFAULT_VISION_MODEL.to_string(),
+            ),
+            TranslateProvider::SiliconFlowFree
+            | TranslateProvider::ModelScopeFree
+            | TranslateProvider::GroqFree
+            | TranslateProvider::GeminiFree
+            | TranslateProvider::OpenRouterFree => {
+                let model = self.config.provider_model(p);
                 (
-                    ZHIPU_API_BASE.to_string(),
-                    self.config.zhipu_api_key.trim().to_string(),
+                    p.api_base_url().to_string(),
+                    self.config.provider_key(p),
+                    model.clone(),
                     model,
-                    ZHIPU_DEFAULT_VISION_MODEL.to_string(),
                 )
             }
             TranslateProvider::CustomOpenAi => {
@@ -4017,27 +4029,80 @@ impl HelioApp {
                     ui.column()
                         .w_fill()
                         .p(16)
-                        .gap(8)
+                        .gap(10)
                         .bg_muted()
                         .rounded(10)
                         .children(|ui| {
-                            ui.heading("翻译引擎（B 站免费 / 智谱免费 / OpenAI 兼容）");
-                            ui.row().w_fill().gap(12).items_center().children(|ui| {
-                                ui.row().w(108).children(|ui| {
-                                    ui.text("服务商").text_sm();
-                                });
-                                if ui
-                                    .select(
-                                        &mut self.config.translate_provider,
-                                        &TranslateProvider::ALL,
-                                    )
-                                    .changed()
-                                {
+                            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                                ui.heading("翻译引擎（免 Key 直连 / 免费自备 Key / OpenAI 兼容）");
+                                ui.spacer();
+                                if self.config.translate_provider.is_keyless() {
+                                    ui.badge("免费 · 免 Key").primary();
+                                } else if self.config.translate_provider.is_free_with_key() {
+                                    ui.badge("免费 · 需自备 Key");
+                                } else {
+                                    ui.badge("自定义端点");
+                                }
+                            });
+
+                            // Group 1: Free & Keyless (zero signup)
+                            ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                ui.text("免 Key 开箱即用").text_sm().font_semibold().muted();
+                            });
+                            ui.flow().w_fill().gap(6).children(|ui| {
+                                for (prov, label) in TranslateProvider::KEYLESS_GROUP {
+                                    let active = self.config.translate_provider == prov;
+                                    let btn = if active {
+                                        ui.button(label).primary().small()
+                                    } else {
+                                        ui.button(label).small()
+                                    };
+                                    if btn.clicked() {
+                                        self.config.translate_provider = prov;
+                                        config_dirty = true;
+                                    }
+                                }
+                            });
+
+                            // Group 2: Official Free Tier (requires user's own free API Key + one-click jump link!)
+                            ui.row().w_fill().items_center().gap(6).pt(2).children(|ui| {
+                                ui.text("官方免费额度（需自行获取免费 Key，下方提供直达入口）")
+                                    .text_sm()
+                                    .font_semibold()
+                                    .muted();
+                            });
+                            ui.flow().w_fill().gap(6).children(|ui| {
+                                for (prov, label) in TranslateProvider::FREE_KEY_GROUP {
+                                    let active = self.config.translate_provider == prov;
+                                    let btn = if active {
+                                        ui.button(label).primary().small()
+                                    } else {
+                                        ui.button(label).small()
+                                    };
+                                    if btn.clicked() {
+                                        self.config.translate_provider = prov;
+                                        config_dirty = true;
+                                    }
+                                }
+                                let custom_active =
+                                    self.config.translate_provider == TranslateProvider::CustomOpenAi;
+                                let cbtn = if custom_active {
+                                    ui.button("自定义 OpenAI").primary().small()
+                                } else {
+                                    ui.button("自定义 OpenAI").small()
+                                };
+                                if cbtn.clicked() {
+                                    self.config.translate_provider = TranslateProvider::CustomOpenAi;
                                     config_dirty = true;
                                 }
                             });
 
-                            match self.config.translate_provider {
+                            ui.separator();
+
+                            let cur_provider = self.config.translate_provider;
+                            ui.text(cur_provider.quota_summary()).text_sm().muted();
+
+                            match cur_provider {
                                 TranslateProvider::BilibiliIndex => {
                                     ui.row().w_fill().gap(12).items_center().children(|ui| {
                                         ui.row().w(108).children(|ui| {
@@ -4047,53 +4112,26 @@ impl HelioApp {
                                             config_dirty = true;
                                         }
                                     });
-                                    ui.text("API 地址（默认直连免费免 Key 的 B 站 Index-Translate 公开端点）")
-                                        .text_sm()
-                                        .muted();
-                                    let base_resp = ui
-                                        .text_input(&mut self.api_base)
-                                        .w_fill()
-                                        .placeholder(DEFAULT_API_BASE)
-                                        .response();
-                                    if base_resp.changed() {
-                                        self.api_dirty = true;
-                                    }
-                                    if base_resp.submitted() {
-                                        config_dirty = true;
-                                        self.api_dirty = false;
-                                    }
-                                    ui.text("API Key（B 站公开端点留空即可）")
-                                        .text_sm()
-                                        .muted();
-                                    let key_resp = ui
-                                        .text_input(&mut self.api_key)
-                                        .w_fill()
-                                        .password()
-                                        .placeholder("可选")
-                                        .response();
-                                    if key_resp.changed() {
-                                        self.api_dirty = true;
-                                    }
-                                    if key_resp.submitted() {
-                                        config_dirty = true;
-                                        self.api_dirty = false;
-                                    }
                                 }
-                                TranslateProvider::ZhipuFree => {
-                                    ui.text(format!(
-                                        "端点：{ZHIPU_API_BASE} · 长期免费（自动关闭思考模式提速，截图视觉兜底默认 {ZHIPU_DEFAULT_VISION_MODEL}）"
-                                    ))
-                                    .text_sm()
-                                    .muted();
+                                TranslateProvider::GoogleFree | TranslateProvider::MyMemoryFree => {
+                                    ui.text("无需任何 API Key，点击「测试连接」即可验证当前网络直连延迟。")
+                                        .text_sm()
+                                        .muted();
+                                }
+                                p if p.is_free_with_key() => {
+                                    ui.text(format!("官方兼容端点：{}", p.api_base_url()))
+                                        .text_sm()
+                                        .muted();
                                     ui.row().w_fill().gap(12).items_center().children(|ui| {
                                         ui.row().w(108).children(|ui| {
-                                            ui.text("智谱免费模型").text_sm();
+                                            ui.text("选用模型").text_sm();
                                         });
+                                        let default_m = p.default_model();
                                         let m_resp = ui
-                                            .text_input(&mut self.config.zhipu_model)
+                                            .text_input(self.config.provider_model_mut(p))
                                             .w_fill()
                                             .small()
-                                            .placeholder(ZHIPU_DEFAULT_TEXT_MODEL)
+                                            .placeholder(default_m)
                                             .response();
                                         if m_resp.changed() {
                                             self.api_dirty = true;
@@ -4103,40 +4141,49 @@ impl HelioApp {
                                             self.api_dirty = false;
                                         }
                                     });
-                                    ui.flow().gap(6).children(|ui| {
-                                        for m in ZHIPU_FREE_MODELS {
-                                            let active = self.config.zhipu_model.trim() == m;
-                                            let label = if m == ZHIPU_DEFAULT_TEXT_MODEL {
-                                                format!("{m}（推荐）")
-                                            } else {
-                                                m.to_string()
-                                            };
-                                            let btn = if active {
-                                                ui.button(label).primary().small()
-                                            } else {
-                                                ui.button(label).small()
-                                            };
-                                            if btn.clicked() {
-                                                self.config.zhipu_model = m.to_string();
-                                                config_dirty = true;
+                                    let presets = p.preset_models();
+                                    if !presets.is_empty() {
+                                        let cur_m = self.config.provider_model(p);
+                                        ui.flow().w_fill().gap(6).children(|ui| {
+                                            for &m in presets {
+                                                let active = cur_m == m;
+                                                let label = if m == p.default_model() {
+                                                    format!("{m}（推荐）")
+                                                } else {
+                                                    m.to_string()
+                                                };
+                                                let btn = if active {
+                                                    ui.button(label).primary().small()
+                                                } else {
+                                                    ui.button(label).small()
+                                                };
+                                                if btn.clicked() {
+                                                    *self.config.provider_model_mut(p) =
+                                                        m.to_string();
+                                                    config_dirty = true;
+                                                }
                                             }
-                                        }
-                                    });
+                                        });
+                                    }
                                     ui.row().w_fill().gap(12).items_center().children(|ui| {
                                         ui.row().w(108).children(|ui| {
-                                            ui.text("智谱 API Key").text_sm();
+                                            ui.text("API Key").text_sm();
                                         });
-                                        let zkey_resp = ui
-                                            .text_input(&mut self.config.zhipu_api_key)
+                                        let hint = format!(
+                                            "粘贴你的 {} 免费 API Key（独立保存，切回其他服务不丢失）",
+                                            p.short_name()
+                                        );
+                                        let k_resp = ui
+                                            .text_input(self.config.provider_key_mut(p))
                                             .w_fill()
                                             .small()
                                             .password()
-                                            .placeholder("粘贴你的智谱开放平台 API Key（切回 B 站也会保留）")
+                                            .placeholder(hint)
                                             .response();
-                                        if zkey_resp.changed() {
+                                        if k_resp.changed() {
                                             self.api_dirty = true;
                                         }
-                                        if zkey_resp.submitted() {
+                                        if k_resp.submitted() {
                                             config_dirty = true;
                                             self.api_dirty = false;
                                         }
@@ -4197,6 +4244,7 @@ impl HelioApp {
                                         }
                                     });
                                 }
+                                _ => {}
                             }
 
                             ui.row().pt(4).gap(8).items_center().children(|ui| {
@@ -4225,18 +4273,26 @@ impl HelioApp {
                                         bridge.push(AsyncEvent::ApiTestFinished(res));
                                     });
                                 }
-                                if self.config.translate_provider == TranslateProvider::ZhipuFree {
-                                    if ui.button("免费获取智谱 Key").ghost().small().clicked() {
-                                        macos::open_url(ZHIPU_API_KEYS_URL);
+                                if let Some(url) = cur_provider.key_signup_url() {
+                                    if ui
+                                        .button(format!("免费获取 {} Key ↗", cur_provider.short_name()))
+                                        .icon(IconName::ExternalLink)
+                                        .primary()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        macos::open_url(url);
                                     }
-                                } else if ui.button("恢复 B 站免费端点").ghost().small().clicked() {
-                                    self.config.translate_provider =
-                                        TranslateProvider::BilibiliIndex;
-                                    self.api_base = DEFAULT_API_BASE.to_string();
-                                    self.api_key.clear();
-                                    self.api_dirty = false;
-                                    config_dirty = true;
-                                    self.pending_toast = Some(String::from("已恢复默认公开端点"));
+                                } else if cur_provider != TranslateProvider::BilibiliIndex {
+                                    if ui.button("切回 B 站免费端点").ghost().small().clicked() {
+                                        self.config.translate_provider =
+                                            TranslateProvider::BilibiliIndex;
+                                        self.api_base = DEFAULT_API_BASE.to_string();
+                                        self.api_dirty = false;
+                                        config_dirty = true;
+                                        self.pending_toast =
+                                            Some(String::from("已切换为 B 站 Index-Translate 免 Key 端点"));
+                                    }
                                 }
                             });
                         });
