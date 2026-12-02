@@ -484,9 +484,12 @@ where
 }
 
 /// Stream multimodal image translation (PNG bytes -> OpenAI `image_url` base64 data URL).
+/// `model_override` defaults to `"Index-Translate-35B-A3B"` when empty, allowing any OpenAI-compatible
+/// Vision LLM (e.g. `gpt-4o-mini`, `Qwen2.5-VL`, `glm-4v`) across macOS, Windows, and Linux.
 pub async fn stream_translate_image<F>(
     api_base: String,
     api_key: String,
+    model_override: String,
     png_bytes: &[u8],
     target_lang: LangCode,
     mut on_chunk: F,
@@ -501,9 +504,14 @@ where
         "请识别图片中的所有文字并翻译为{}，保持原有段落层次，直接输出译文，不要进行额外解释。",
         target_lang.zh_name()
     );
+    let model = if model_override.trim().is_empty() {
+        "Index-Translate-35B-A3B"
+    } else {
+        model_override.trim()
+    };
 
     let payload = json!({
-        "model": "Index-Translate-35B-A3B",
+        "model": model,
         "messages": [{
             "role": "user",
             "content": [

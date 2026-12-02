@@ -8,9 +8,10 @@ use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, OcrProvider, TtsProvider};
 use crate::history::HistoryStore;
 use crate::macos;
+use crate::ocr;
 use crate::selection_badge;
 use crate::theme::{Density, PaletteId, build_themes, glass_tokens, pos_badge_colors};
 use crate::translate::{
@@ -20,6 +21,7 @@ use crate::translate::{
     translate_ocr_blocks,
 };
 use crate::tray::HelioTray;
+use crate::tts;
 use crate::vocab::VocabStore;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +108,7 @@ pub enum AsyncEvent {
     },
     ScreenshotCancelled(String),
     ApiTestFinished(Result<u128, String>),
+    ToastMessage(String),
 }
 
 /// Shared cross-thread inbox + CPUI waker handle.
@@ -408,7 +411,7 @@ impl HelioApp {
     }
 
     fn speak(&self, text: &str) {
-        macos::speak_offline_with_rate(text, self.config.tts_rate.round() as u32);
+        tts::speak(text, &self.config, &self.rt, &self.bridge);
     }
 
     fn refresh_permissions(&mut self) {
@@ -577,7 +580,12 @@ impl HelioApp {
         self.screenshot_orig_bitmap = Bitmap::from_png(&png_bytes).ok();
         self.screenshot_rendered_bitmap = None;
         self.screenshot_rendered_png = None;
-        self.screenshot_view = ScreenshotViewMode::InPlace;
+        let ocr_provider = self.config.ocr_provider;
+        self.screenshot_view = if ocr_provider == OcrProvider::VisionLlm {
+            ScreenshotViewMode::TextCompare
+        } else {
+            ScreenshotViewMode::InPlace
+        };
 
         self.dict_card = None;
         self.dict_loading = false;
@@ -585,69 +593,139 @@ impl HelioApp {
         self.result.clear();
         self.error_msg = None;
         self.streaming = true;
-        self.status = String::from("Apple Vision 定位文字 + 原位换字中…");
+        self.status = match ocr_provider {
+            OcrProvider::Auto => String::from("原生 OCR 定位文字 + 翻译中…"),
+            OcrProvider::SystemNative => String::from("系统原生离线 OCR 识别中…"),
+            OcrProvider::VisionLlm => String::from("多模态视觉大模型识别翻译中…"),
+        };
 
         let api_base = self.api_base.clone();
         let api_key = self.api_key.clone();
+        let ocr_api_base = if !self.config.ocr_api_base.trim().is_empty() {
+            self.config.ocr_api_base.trim().to_string()
+        } else {
+            api_base.clone()
+        };
+        let ocr_api_key = if !self.config.ocr_api_key.trim().is_empty() {
+            self.config.ocr_api_key.trim().to_string()
+        } else {
+            api_key.clone()
+        };
+        let ocr_model = self.config.ocr_model.trim().to_string();
         let target_lang = self.target_lang;
         let bridge = self.bridge.clone();
 
         self.active_task = Some(self.rt.spawn(async move {
-            // Pipeline 1 (Primary): Apple Vision OCR -> Index-Translate JSON batch -> CoreText in-place overlay!
-            let ocr_res = {
-                let bytes_clone = png_bytes.clone();
-                tokio::task::spawn_blocking(move || macos::run_vision_ocr(&bytes_clone))
-                    .await
-                    .unwrap_or_else(|e| Err(format!("OCR 线程异常: {e}")))
-            };
-
-            if let Ok(blocks) = ocr_res {
-                if !blocks.is_empty() {
-                    let texts: Vec<String> = blocks.iter().map(|b| b.text.clone()).collect();
-                    if let Ok(translated_list) =
-                        translate_ocr_blocks(&api_base, &api_key, &texts, target_lang).await
-                    {
-                        let render_blocks: Vec<macos::RenderBlock> = blocks
-                            .iter()
-                            .zip(translated_list.iter())
-                            .map(|(b, t)| macos::RenderBlock {
-                                translated: t.clone(),
-                                x: b.x,
-                                y: b.y,
-                                w: b.w,
-                                h: b.h,
-                            })
-                            .collect();
-                        let full_text = translated_list.join("\n");
-                        let orig_for_render = png_bytes.clone();
-                        let rendered = tokio::task::spawn_blocking(move || {
-                            macos::render_in_place_overlay(&orig_for_render, &render_blocks)
-                        })
+            // Pipeline 1 (OS-native OCR): macOS Apple Vision (+ CoreText in-place overlay) /
+            // Windows WinRT Windows.Media.Ocr / Linux Tesseract
+            if ocr_provider != OcrProvider::VisionLlm {
+                let ocr_res = {
+                    let bytes_clone = png_bytes.clone();
+                    tokio::task::spawn_blocking(move || ocr::run_system_native_ocr(&bytes_clone))
                         .await
-                        .unwrap_or_else(|e| Err(format!("渲染线程异常: {e}")));
+                        .unwrap_or_else(|e| Err(format!("OCR 线程异常: {e}")))
+                };
 
-                        if let Ok(rendered_png) = rendered {
-                            bridge.push(AsyncEvent::ScreenshotRendered {
-                                req_id,
-                                rendered_png,
-                                full_text,
-                            });
-                            return;
+                match ocr_res {
+                    Ok(ocr::NativeOcrOutcome::PositionedBlocks(blocks)) if !blocks.is_empty() => {
+                        let texts: Vec<String> = blocks.iter().map(|b| b.text.clone()).collect();
+                        if let Ok(translated_list) =
+                            translate_ocr_blocks(&api_base, &api_key, &texts, target_lang).await
+                        {
+                            let render_blocks: Vec<macos::RenderBlock> = blocks
+                                .iter()
+                                .zip(translated_list.iter())
+                                .map(|(b, t)| macos::RenderBlock {
+                                    translated: t.clone(),
+                                    x: b.x,
+                                    y: b.y,
+                                    w: b.w,
+                                    h: b.h,
+                                })
+                                .collect();
+                            let full_text = translated_list.join("\n");
+                            let orig_for_render = png_bytes.clone();
+                            let rendered = tokio::task::spawn_blocking(move || {
+                                macos::render_in_place_overlay(&orig_for_render, &render_blocks)
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("渲染线程异常: {e}")));
+
+                            if let Ok(rendered_png) = rendered {
+                                bridge.push(AsyncEvent::ScreenshotRendered {
+                                    req_id,
+                                    rendered_png,
+                                    full_text,
+                                });
+                                return;
+                            }
                         }
                     }
+                    Ok(ocr::NativeOcrOutcome::PlainText(plain)) if !plain.trim().is_empty() => {
+                        let req = TranslateRequest {
+                            api_base: api_base.clone(),
+                            api_key: api_key.clone(),
+                            text: plain,
+                            source_lang: LangCode::Auto,
+                            target_lang,
+                            model: ModelChoice::Auto,
+                            glossary: String::new(),
+                            instruction: String::new(),
+                        };
+                        let b_chunk = bridge.clone();
+                        let outcome = stream_translate(req, move |delta| {
+                            b_chunk.push(AsyncEvent::StreamChunk {
+                                req_id,
+                                delta: delta.to_string(),
+                            });
+                        })
+                        .await;
+                        match outcome {
+                            Ok(final_text) => {
+                                bridge.push(AsyncEvent::StreamFinished { req_id, final_text })
+                            }
+                            Err(message) => {
+                                bridge.push(AsyncEvent::StreamError { req_id, message })
+                            }
+                        }
+                        return;
+                    }
+                    Err(err) if ocr_provider == OcrProvider::SystemNative => {
+                        bridge.push(AsyncEvent::StreamError {
+                            req_id,
+                            message: format!("原生离线 OCR 失败：{err}"),
+                        });
+                        return;
+                    }
+                    _ if ocr_provider == OcrProvider::SystemNative => {
+                        bridge.push(AsyncEvent::StreamError {
+                            req_id,
+                            message: String::from(
+                                "系统原生 OCR 未识别到文字（可在设置中切换为「自动」或「多模态视觉大模型」）",
+                            ),
+                        });
+                        return;
+                    }
+                    _ => {}
                 }
             }
 
-            // Pipeline 2 (Fallback): direct multimodal image translation via Index-Translate-35B-A3B
+            // Pipeline 2 (Cross-platform Vision LLM): Index-Translate-35B-A3B or custom OpenAI Vision model
             let b_chunk = bridge.clone();
-            let outcome =
-                stream_translate_image(api_base, api_key, &png_bytes, target_lang, move |delta| {
+            let outcome = stream_translate_image(
+                ocr_api_base,
+                ocr_api_key,
+                ocr_model,
+                &png_bytes,
+                target_lang,
+                move |delta| {
                     b_chunk.push(AsyncEvent::StreamChunk {
                         req_id,
                         delta: delta.to_string(),
                     });
-                })
-                .await;
+                },
+            )
+            .await;
 
             match outcome {
                 Ok(final_text) => bridge.push(AsyncEvent::StreamFinished { req_id, final_text }),
@@ -776,6 +854,9 @@ impl HelioApp {
                         Ok(ms) => format!("端点连接正常 ✓（响应 {ms} ms）"),
                         Err(e) => format!("测试失败：{e}"),
                     });
+                }
+                AsyncEvent::ToastMessage(msg) => {
+                    self.pending_toast = Some(msg);
                 }
                 _ => {}
             }
@@ -2374,30 +2455,174 @@ impl HelioApp {
                         .bg_muted()
                         .rounded(10)
                         .children(|ui| {
-                            ui.heading("离线语音朗读（macOS TTS）");
+                            ui.heading("语音朗读（TTS · 跨平台可配）");
                             ui.row().w_fill().gap(12).items_center().children(|ui| {
                                 ui.row().w(108).children(|ui| {
-                                    ui.text("朗读语速").text_sm();
+                                    ui.text("朗读引擎").text_sm();
                                 });
                                 if ui
-                                    .slider(&mut self.config.tts_rate, 140.0..=260.0)
-                                    .step(10.0)
+                                    .select(&mut self.config.tts_provider, &TtsProvider::ALL)
                                     .changed()
                                 {
                                     config_dirty = true;
                                 }
-                                ui.text(format!("{:.0} 词/分", self.config.tts_rate))
+                            });
+                            if self.config.tts_provider == TtsProvider::System {
+                                ui.text(format!("当前系统引擎：{}", tts::system_tts_label()))
                                     .text_sm()
                                     .muted();
+                            }
+                            if self.config.tts_provider != TtsProvider::Disabled {
+                                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                                    ui.row().w(108).children(|ui| {
+                                        ui.text("朗读语速").text_sm();
+                                    });
+                                    if ui
+                                        .slider(&mut self.config.tts_rate, 140.0..=260.0)
+                                        .step(10.0)
+                                        .changed()
+                                    {
+                                        config_dirty = true;
+                                    }
+                                    ui.text(format!("{:.0} 词/分", self.config.tts_rate))
+                                        .text_sm()
+                                        .muted();
+                                    if ui
+                                        .button("试听")
+                                        .icon(IconName::Volume)
+                                        .small()
+                                        .clicked()
+                                    {
+                                        self.speak("Helio translates effortlessly across platforms.");
+                                    }
+                                });
+                            }
+                            if self.config.tts_provider == TtsProvider::OpenAiApi {
+                                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                                    ui.row().w(108).children(|ui| {
+                                        ui.text("TTS Base URL").text_sm();
+                                    });
+                                    if ui
+                                        .text_input(&mut self.config.tts_api_base)
+                                        .w_fill()
+                                        .small()
+                                        .placeholder("留空默认复用翻译接口（如 https://api.openai.com/v1）")
+                                        .changed()
+                                    {
+                                        config_dirty = true;
+                                    }
+                                });
+                                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                                    ui.row().w(108).children(|ui| {
+                                        ui.text("TTS API Key").text_sm();
+                                    });
+                                    if ui
+                                        .text_input(&mut self.config.tts_api_key)
+                                        .w_fill()
+                                        .small()
+                                        .password()
+                                        .placeholder("留空自动复用翻译 API Key")
+                                        .changed()
+                                    {
+                                        config_dirty = true;
+                                    }
+                                });
+                                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                                    ui.row().w(108).children(|ui| {
+                                        ui.text("模型 / 音色").text_sm();
+                                    });
+                                    if ui
+                                        .text_input(&mut self.config.tts_model)
+                                        .w(150)
+                                        .small()
+                                        .placeholder("tts-1 / kokoro")
+                                        .changed()
+                                    {
+                                        config_dirty = true;
+                                    }
+                                    if ui
+                                        .text_input(&mut self.config.tts_voice)
+                                        .w(130)
+                                        .small()
+                                        .placeholder("alloy / nova")
+                                        .changed()
+                                    {
+                                        config_dirty = true;
+                                    }
+                                });
+                            }
+                        });
+
+                    ui.column()
+                        .w_fill()
+                        .p(16)
+                        .gap(10)
+                        .bg_muted()
+                        .rounded(10)
+                        .children(|ui| {
+                            ui.heading("截图识别（OCR · 跨平台可配）");
+                            ui.row().w_fill().gap(12).items_center().children(|ui| {
+                                ui.row().w(108).children(|ui| {
+                                    ui.text("识别引擎").text_sm();
+                                });
                                 if ui
-                                    .button("试听")
-                                    .icon(IconName::Volume)
-                                    .small()
-                                    .clicked()
+                                    .select(&mut self.config.ocr_provider, &OcrProvider::ALL)
+                                    .changed()
                                 {
-                                    self.speak("Helio translates effortlessly on macOS.");
+                                    config_dirty = true;
                                 }
                             });
+                            ui.text(format!(
+                                "本机原生引擎：{}（Windows 自动用 WinRT OCR，或切换多模态视觉模型全平台通用）",
+                                ocr::system_ocr_label()
+                            ))
+                            .text_sm()
+                            .muted();
+                            if self.config.ocr_provider != OcrProvider::SystemNative {
+                                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                                    ui.row().w(108).children(|ui| {
+                                        ui.text("视觉模型").text_sm();
+                                    });
+                                    if ui
+                                        .text_input(&mut self.config.ocr_model)
+                                        .w_fill()
+                                        .small()
+                                        .placeholder("留空默认 Index-Translate-35B-A3B，可填 gpt-4o-mini / Qwen2.5-VL")
+                                        .changed()
+                                    {
+                                        config_dirty = true;
+                                    }
+                                });
+                                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                                    ui.row().w(108).children(|ui| {
+                                        ui.text("OCR Base URL").text_sm();
+                                    });
+                                    if ui
+                                        .text_input(&mut self.config.ocr_api_base)
+                                        .w_fill()
+                                        .small()
+                                        .placeholder("留空自动复用翻译接口地址")
+                                        .changed()
+                                    {
+                                        config_dirty = true;
+                                    }
+                                });
+                                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                                    ui.row().w(108).children(|ui| {
+                                        ui.text("OCR API Key").text_sm();
+                                    });
+                                    if ui
+                                        .text_input(&mut self.config.ocr_api_key)
+                                        .w_fill()
+                                        .small()
+                                        .password()
+                                        .placeholder("留空自动复用翻译 API Key")
+                                        .changed()
+                                    {
+                                        config_dirty = true;
+                                    }
+                                });
+                            }
                         });
 
                     ui.column()

@@ -2,10 +2,12 @@ mod app;
 mod config;
 mod history;
 mod macos;
+mod ocr;
 mod selection_badge;
 mod theme;
 mod translate;
 mod tray;
+mod tts;
 mod vocab;
 
 use std::sync::Arc;

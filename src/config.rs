@@ -6,6 +6,36 @@ use crate::app::{DisplayMode, TranslateStyle};
 use crate::theme::{Density, PaletteId};
 use crate::translate::{DEFAULT_API_BASE, ModelChoice};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TtsProvider {
+    System,
+    OpenAiApi,
+    Disabled,
+}
+
+impl TtsProvider {
+    pub const ALL: [(TtsProvider, &'static str); 3] = [
+        (TtsProvider::System, "系统原生离线（macOS / Win / Linux）"),
+        (TtsProvider::OpenAiApi, "OpenAI 兼容 TTS 接口（跨平台）"),
+        (TtsProvider::Disabled, "关闭语音朗读"),
+    ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OcrProvider {
+    Auto,
+    SystemNative,
+    VisionLlm,
+}
+
+impl OcrProvider {
+    pub const ALL: [(OcrProvider, &'static str); 3] = [
+        (OcrProvider::Auto, "自动（原生 OCR 优先 → 视觉模型兜底）"),
+        (OcrProvider::SystemNative, "仅系统原生离线 OCR"),
+        (OcrProvider::VisionLlm, "多模态视觉大模型（全平台通用）"),
+    ];
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -22,7 +52,16 @@ pub struct AppConfig {
     pub auto_dict_card: bool,
     pub auto_copy_result: bool,
     pub auto_gloss: bool,
+    pub tts_provider: TtsProvider,
     pub tts_rate: f64,
+    pub tts_api_base: String,
+    pub tts_api_key: String,
+    pub tts_model: String,
+    pub tts_voice: String,
+    pub ocr_provider: OcrProvider,
+    pub ocr_api_base: String,
+    pub ocr_api_key: String,
+    pub ocr_model: String,
     pub hide_on_close: bool,
     pub always_on_top: bool,
     pub api_base: String,
@@ -49,7 +88,16 @@ impl Default for AppConfig {
             auto_dict_card: true,
             auto_copy_result: false,
             auto_gloss: false,
+            tts_provider: TtsProvider::System,
             tts_rate: 190.0,
+            tts_api_base: String::new(),
+            tts_api_key: String::new(),
+            tts_model: String::from("tts-1"),
+            tts_voice: String::from("alloy"),
+            ocr_provider: OcrProvider::Auto,
+            ocr_api_base: String::new(),
+            ocr_api_key: String::new(),
+            ocr_model: String::new(),
             hide_on_close: true,
             always_on_top: false,
             api_base: DEFAULT_API_BASE.to_string(),
