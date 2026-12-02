@@ -150,9 +150,13 @@ pub struct DictCard {
     #[serde(default)]
     pub meanings: Vec<DictMeaning>,
     #[serde(default)]
+    pub forms: String,
+    #[serde(default)]
     pub example_src: String,
     #[serde(default)]
     pub example_tgt: String,
+    #[serde(default)]
+    pub source: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1247,7 +1251,180 @@ where
     Err(String::from("精读解析请求重试后仍失败"))
 }
 
-/// Request a crisp dictionary card for a single word (phonetic/reading, POS meanings, 1 short example).
+fn split_leading_pos(line: &str) -> (String, String) {
+    let trimmed = line.trim();
+    if let Some((head, tail)) = trimmed.split_once(' ') {
+        let h = head.trim();
+        let is_pos = h.len() <= 10
+            && h.ends_with('.')
+            && h.chars().all(|c| c.is_ascii_alphabetic() || c == '.' || c == '/');
+        if is_pos && !tail.trim().is_empty() {
+            return (h.to_string(), tail.trim().to_string());
+        }
+    }
+    (String::new(), trimmed.to_string())
+}
+
+/// Parse Youdao public `dict.youdao.com/jsonapi` JSON payload into a crisp `DictCard`
+/// (supports EN→ZH `ec`, ZH→EN `ce`, word forms `wfs`, and bilingual example `blng_sents_part`).
+fn parse_youdao_dict_json(query: &str, v: &Value) -> Option<DictCard> {
+    let mut phonetic = String::new();
+    let mut meanings: Vec<DictMeaning> = Vec::new();
+    let mut forms = String::new();
+
+    if let Some(word_obj) = v
+        .pointer("/ec/word/0")
+        .filter(|w| w.is_object())
+    {
+        let us = word_obj
+            .get("usphone")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let uk = word_obj
+            .get("ukphone")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        phonetic = match (us, uk) {
+            (Some(u), Some(k)) if u == k => format!("/{u}/"),
+            (Some(u), Some(k)) => format!("美 /{u}/  英 /{k}/"),
+            (Some(u), None) => format!("美 /{u}/"),
+            (None, Some(k)) => format!("英 /{k}/"),
+            (None, None) => String::new(),
+        };
+
+        if let Some(trs) = word_obj.get("trs").and_then(|a| a.as_array()) {
+            for tr in trs.iter().take(6) {
+                if let Some(line) = tr
+                    .pointer("/tr/0/l/i/0")
+                    .and_then(|s| s.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let (pos, def) = split_leading_pos(line);
+                    meanings.push(DictMeaning { pos, def });
+                }
+            }
+        }
+
+        if let Some(wfs) = word_obj.get("wfs").and_then(|a| a.as_array()) {
+            let mut form_items = Vec::new();
+            for item in wfs.iter().take(5) {
+                if let (Some(name), Some(val)) = (
+                    item.pointer("/wf/name").and_then(|s| s.as_str()),
+                    item.pointer("/wf/value").and_then(|s| s.as_str()),
+                ) {
+                    let n = name.trim();
+                    let val = val.trim();
+                    if !n.is_empty() && !val.is_empty() {
+                        form_items.push(format!("{n} {val}"));
+                    }
+                }
+            }
+            forms = form_items.join(" · ");
+        }
+    } else if let Some(word_obj) = v
+        .pointer("/ce/word/0")
+        .filter(|w| w.is_object())
+    {
+        if let Some(p) = word_obj
+            .get("phone")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            phonetic = p.to_string();
+        }
+        if let Some(trs) = word_obj.get("trs").and_then(|a| a.as_array()) {
+            for tr in trs.iter().take(6) {
+                let Some(l) = tr.pointer("/tr/0/l") else {
+                    continue;
+                };
+                let pos = l
+                    .get("pos")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let mut text = String::new();
+                if let Some(arr) = l.get("i").and_then(|a| a.as_array()) {
+                    for elem in arr {
+                        if let Some(s) = elem.as_str() {
+                            text.push_str(s);
+                        } else if let Some(s) = elem.get("#text").and_then(|t| t.as_str()) {
+                            text.push_str(s);
+                        }
+                    }
+                }
+                let def = text.trim().to_string();
+                if !def.is_empty() {
+                    meanings.push(DictMeaning { pos, def });
+                }
+            }
+        }
+    }
+
+    if meanings.is_empty() {
+        return None;
+    }
+
+    let (example_src, example_tgt) = v
+        .pointer("/blng_sents_part/sentence-pair/0")
+        .map(|pair| {
+            let src = pair
+                .get("sentence")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let tgt = pair
+                .get("sentence-translation")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            (src, tgt)
+        })
+        .unwrap_or_default();
+
+    Some(DictCard {
+        word: query.trim().to_string(),
+        phonetic,
+        meanings,
+        forms,
+        example_src,
+        example_tgt,
+        source: String::from("有道词典"),
+    })
+}
+
+/// Fast keyless dictionary lookup via Youdao public JSON API (~200-350ms, 3.5s timeout).
+async fn fetch_youdao_dict_card(client: &Client, word: &str) -> Option<DictCard> {
+    let trimmed = word.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let resp = client
+        .get("https://dict.youdao.com/jsonapi")
+        .query(&[
+            ("q", trimmed),
+            ("dicts", r#"{"count":99,"dicts":[["ec","ce","blng_sents_part"]]}"#),
+        ])
+        .timeout(Duration::from_millis(3500))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let v: Value = resp.json().await.ok()?;
+    parse_youdao_dict_json(trimmed, &v)
+}
+
+/// Request a crisp dictionary card for a single word (phonetic/reading, POS meanings, word forms, 1 short example).
+/// For EN↔ZH single words, queries Youdao's keyless public dictionary first (~200-350ms, zero API key!)
+/// and seamlessly falls back to the configured LLM if Youdao has no entry or for other language pairs.
 pub async fn fetch_dict_card(
     api_base: &str,
     api_key: &str,
@@ -1255,10 +1432,20 @@ pub async fn fetch_dict_card(
     word: &str,
     target_lang: LangCode,
 ) -> Result<DictCard, String> {
+    let client = make_client()?;
+    let src_lang = detect_language(word);
+    let is_en_zh_pair = (src_lang == LangCode::En && target_lang == LangCode::Zh)
+        || (src_lang == LangCode::Zh && target_lang == LangCode::En);
+
+    if is_en_zh_pair {
+        if let Some(card) = fetch_youdao_dict_card(&client, word).await {
+            return Ok(card);
+        }
+    }
+
     if is_zhipu_endpoint(api_base) && api_key.trim().is_empty() {
         return Err(String::from("请先在设置中填写智谱 API Key"));
     }
-    let client = make_client()?;
     let prompt = format!(
         "请作为精简词典解析单词 \"{word}\"，目标释义语言为{tgt}。\n\
          严格只输出一个合法 JSON 对象，不要有任何 Markdown 标记或额外文字。\n\
@@ -1278,7 +1465,12 @@ pub async fn fetch_dict_card(
         request_chat_text(&client, api_base, api_key, model, &prompt, 512, "词典查询").await?;
     let cleaned = extract_json_slice(&stripped, '{', '}');
 
-    serde_json::from_str::<DictCard>(cleaned).map_err(|e| format!("词典 JSON 解析失败: {e}"))
+    let mut card =
+        serde_json::from_str::<DictCard>(cleaned).map_err(|e| format!("词典 JSON 解析失败: {e}"))?;
+    if card.source.is_empty() {
+        card.source = String::from("AI 词典");
+    }
+    Ok(card)
 }
 
 /// Choose fast 2B model for small/medium OCR batches (≤12 blocks and ≤400 chars),
@@ -1642,5 +1834,55 @@ mod tests {
             other => panic!("expected Clause, got {other:?}"),
         }
         assert!(parse_gloss_pipe_line("```").is_none());
+    }
+
+    #[test]
+    fn test_parse_youdao_dict_json_ec_and_ce() {
+        let ec = json!({
+            "ec": {
+                "word": [{
+                    "usphone": "həˈloʊ",
+                    "ukphone": "həˈləʊ",
+                    "trs": [
+                        {"tr": [{"l": {"i": ["int. 喂，你好"]}}]},
+                        {"tr": [{"l": {"i": ["n. 招呼，问候"]}}]}
+                    ],
+                    "wfs": [
+                        {"wf": {"name": "复数", "value": "hellos"}},
+                        {"wf": {"name": "现在分词", "value": "helloing"}}
+                    ]
+                }]
+            },
+            "blng_sents_part": {
+                "sentence-pair": [{
+                    "sentence": "Oh, hello, he said.",
+                    "sentence-translation": "“嗨，你好。”他说。"
+                }]
+            }
+        });
+        let card = parse_youdao_dict_json("hello", &ec).expect("ec card should parse");
+        assert_eq!(card.word, "hello");
+        assert_eq!(card.phonetic, "美 /həˈloʊ/  英 /həˈləʊ/");
+        assert_eq!(card.meanings.len(), 2);
+        assert_eq!(card.meanings[0].pos, "int.");
+        assert_eq!(card.meanings[0].def, "喂，你好");
+        assert_eq!(card.forms, "复数 hellos · 现在分词 helloing");
+        assert_eq!(card.example_src, "Oh, hello, he said.");
+        assert_eq!(card.source, "有道词典");
+
+        let ce = json!({
+            "ce": {
+                "word": [{
+                    "phone": "cuǐ càn",
+                    "trs": [
+                        {"tr": [{"l": {"pos": "adj.", "i": ["", {"#text": "bright"}]}}]}
+                    ]
+                }]
+            }
+        });
+        let ce_card = parse_youdao_dict_json("璀璨", &ce).expect("ce card should parse");
+        assert_eq!(ce_card.phonetic, "cuǐ càn");
+        assert_eq!(ce_card.meanings[0].pos, "adj.");
+        assert_eq!(ce_card.meanings[0].def, "bright");
     }
 }

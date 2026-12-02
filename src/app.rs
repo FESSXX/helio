@@ -1873,6 +1873,9 @@ impl HelioApp {
                     if !card.phonetic.is_empty() {
                         ui.text(&card.phonetic).text_sm().muted();
                     }
+                    if !card.source.is_empty() {
+                        ui.badge(&card.source);
+                    }
                     ui.spacer();
                     if ui
                         .button("朗读")
@@ -1899,6 +1902,12 @@ impl HelioApp {
                         }
                         ui.text(&m.def).text_size((self.font_size as f32) + 1.0);
                     });
+                }
+
+                if !card.forms.is_empty() {
+                    ui.text(format!("词形变化：{}", card.forms))
+                        .text_sm()
+                        .muted();
                 }
 
                 if !card.example_src.is_empty() {

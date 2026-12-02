@@ -21,6 +21,7 @@ Lightweight native macOS **selection, screenshot OCR, and document translator** 
 - **Streaming Word-by-Word Highlight + Clause Breakdown**:
   - Live SSE line-by-line gloss streams words as they arrive (~1s to first word, auto-disabling slow hidden thinking chains on DeepSeek/Qwen/Bailian/GLM hybrid models) with an in-memory 0 ms LRU cache.
   - Hover any word directly on the original sentence for instant gloss tooltips; click to lock highlight with an anchored mini dictionary popover (IPA/Hiragana, offline TTS, star to vocab, or full dictionary card), plus structural clause breakdown below.
+  - **Keyless Fast Dictionary Card**: Single-word EN↔ZH lookups hit Youdao's public dictionary API first (~200–350 ms, zero API key, US/UK IPA, word forms, and authoritative bilingual examples), seamlessly falling back to your configured LLM for rare words or other languages.
 - **Native Document Translation (`⌘2`) — `MD / TXT / SRT / VTT / DOCX / PDF`**:
   - Global Finder drag-and-drop onto Helio (or native macOS file picker), concurrent paragraph translation with live progress bar, pause/resume, single-segment retry, and bilingual / target-only export.
   - **Markdown**: Preserves YAML frontmatter, fenced code blocks, headings, lists, blockquotes, and tables.
