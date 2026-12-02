@@ -301,7 +301,7 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
                 // 3. Fall back to instant native CGEvent Cmd+C with clipboard backup/restore
                 let text = cached
                     .or_else(|| match read_ax_selected_text() {
-                        AxSelection::Text(t) => Some(t),
+                        AxSelection::Text { text, .. } => Some(text),
                         _ => None,
                     })
                     .or_else(crate::macos::grab_selected_text);
@@ -337,11 +337,16 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
         dispatch_on_main(f);
     }
 
-    // Track left mouse down position & timestamp to recognize drag selections cleanly.
+    // Track left mouse down position, drag count & timestamp to distinguish intentional text
+    // selections from casual clicks or hand-jitter inside input boxes.
     struct DragState {
         down_at: Option<(f64, f64, Instant)>,
+        drag_events: u32,
     }
-    static DRAG_STATE: Mutex<DragState> = Mutex::new(DragState { down_at: None });
+    static DRAG_STATE: Mutex<DragState> = Mutex::new(DragState {
+        down_at: None,
+        drag_events: 0,
+    });
 
     // Local monitor: catches clicks directly on our non-activating floating badge panel!
     let local_block = RcBlock::new(move |ev_ptr: NonNull<NSEvent>| -> *mut NSEvent {
@@ -379,6 +384,14 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
                 let loc = NSEvent::mouseLocation();
                 if let Ok(mut st) = DRAG_STATE.lock() {
                     st.down_at = Some((loc.x, loc.y, Instant::now()));
+                    st.drag_events = 0;
+                }
+            }
+            NSEventType::LeftMouseDragged => {
+                if let Ok(mut st) = DRAG_STATE.lock() {
+                    if st.down_at.is_some() {
+                        st.drag_events = st.drag_events.saturating_add(1);
+                    }
                 }
             }
             NSEventType::RightMouseDown | NSEventType::ScrollWheel | NSEventType::KeyDown => {
@@ -392,31 +405,47 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
                 }
                 let loc = NSEvent::mouseLocation();
                 let click_count = ev.clickCount();
-                let down = DRAG_STATE.lock().ok().and_then(|mut s| s.down_at.take());
+                let (down, drag_events) = DRAG_STATE
+                    .lock()
+                    .ok()
+                    .map(|mut s| {
+                        let d = s.down_at.take();
+                        let c = s.drag_events;
+                        s.drag_events = 0;
+                        (d, c)
+                    })
+                    .unwrap_or((None, 0));
 
-                let mut is_drag = false;
-                let mut is_clean_text_drag = false;
+                let mut is_real_drag = false;
+                let mut is_strict_fallback_drag = false;
                 if let Some((dx0, dy0, t0)) = down {
                     let dx = (loc.x - dx0).abs();
                     let dy = (loc.y - dy0).abs();
                     let dist = (dx * dx + dy * dy).sqrt();
                     let elapsed = t0.elapsed();
-                    // Sensitive enough for short words (6pt) when AX confirms selection
-                    if dist >= 6.0 && elapsed < Duration::from_millis(2600) {
-                        is_drag = true;
-                        // Clean horizontal/multi-line text selection drag for non-AX fallback apps
-                        if dx >= 14.0
-                            && dy <= 100.0
-                            && dx >= dy * 0.65
+                    // Require actual drag motion (>=2 drag events, >=16pt, >=60ms) so casual clicks
+                    // with tiny hand movement NEVER trigger the floating icon!
+                    if drag_events >= 2
+                        && dist >= 16.0
+                        && elapsed >= Duration::from_millis(60)
+                        && elapsed < Duration::from_millis(2800)
+                    {
+                        is_real_drag = true;
+                        // Even stricter horizontal drag requirement when an app doesn't expose AX text
+                        if drag_events >= 3
+                            && dx >= 28.0
+                            && dy <= 55.0
+                            && dx >= dy * 1.5
+                            && elapsed >= Duration::from_millis(90)
                             && elapsed < Duration::from_millis(2000)
                         {
-                            is_clean_text_drag = true;
+                            is_strict_fallback_drag = true;
                         }
                     }
                 }
-                let is_multi_click = click_count >= 2;
+                let is_double_click = click_count == 2 && drag_events <= 1;
 
-                if !is_drag && !is_multi_click {
+                if !is_real_drag && !is_double_click {
                     return;
                 }
 
@@ -434,18 +463,36 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
                 let seq = SHOW_GEN.fetch_add(1, Ordering::SeqCst) + 1;
                 let cursor = (loc.x, loc.y);
 
-                // Probe AXSelectedText off-thread after a snappy 30ms settle delay.
+                // Probe AXSelectedText off-thread after a 40ms settle delay.
                 thread::spawn(move || {
-                    thread::sleep(Duration::from_millis(30));
+                    thread::sleep(Duration::from_millis(40));
                     if SHOW_GEN.load(Ordering::SeqCst) != seq || !ENABLED.load(Ordering::Relaxed) {
                         return;
                     }
 
                     let show_payload: Option<Option<String>> = match read_ax_selected_text() {
-                        AxSelection::Text(t) => Some(Some(t)),
+                        AxSelection::Text {
+                            text,
+                            is_single_line_input,
+                        } => {
+                            // Never pop up when simply clicking/double-clicking an address bar or
+                            // search input (which often auto-selects a URL or existing text).
+                            let looks_like_url = text.starts_with("http://")
+                                || text.starts_with("https://")
+                                || text.starts_with("www.");
+                            if is_single_line_input && (!is_real_drag || looks_like_url) {
+                                None
+                            } else {
+                                Some(Some(text))
+                            }
+                        }
                         AxSelection::Empty => None,
-                        AxSelection::UnsupportedOrNonText(is_non_text_control) => {
-                            if !is_non_text_control && (is_clean_text_drag || is_multi_click) {
+                        AxSelection::UnsupportedOrNonText {
+                            skip_fallback,
+                        } => {
+                            // NEVER show blind fallback on single/double clicks or inside input boxes!
+                            // Only allow fallback on a deliberate horizontal text-selection drag.
+                            if !skip_fallback && is_strict_fallback_drag {
                                 Some(None)
                             } else {
                                 None
@@ -482,6 +529,7 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
     });
 
     let global_mask = NSEventMask::LeftMouseDown
+        | NSEventMask::LeftMouseDragged
         | NSEventMask::LeftMouseUp
         | NSEventMask::RightMouseDown
         | NSEventMask::ScrollWheel
@@ -505,10 +553,14 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
 
 #[cfg(target_os = "macos")]
 enum AxSelection {
-    Text(String),
+    Text {
+        text: String,
+        is_single_line_input: bool,
+    },
     Empty,
-    /// `bool` is true when focused element is a known non-text UI widget (scrollbar/button/slider/etc.).
-    UnsupportedOrNonText(bool),
+    /// `skip_fallback` is true when focused element is a non-text UI widget or editable input box
+    /// where blind fallback must never trigger.
+    UnsupportedOrNonText { skip_fallback: bool },
 }
 
 /// Read currently selected text directly via macOS Accessibility API (`AXUIElement`) in <1ms,
@@ -595,7 +647,9 @@ fn read_ax_selected_text() -> AxSelection {
     unsafe {
         let sys = AXUIElementCreateSystemWide();
         if sys.is_null() {
-            return AxSelection::UnsupportedOrNonText(false);
+            return AxSelection::UnsupportedOrNonText {
+                skip_fallback: false,
+            };
         }
 
         // Politely enable AXManualAccessibility on focused Chromium/Electron app if needed.
@@ -618,13 +672,17 @@ fn read_ax_selected_text() -> AxSelection {
         CFRelease(sys);
 
         if err_focus != K_AX_ERROR_SUCCESS || focused.is_null() {
-            return AxSelection::UnsupportedOrNonText(false);
+            return AxSelection::UnsupportedOrNonText {
+                skip_fallback: false,
+            };
         }
 
-        // Check AXRole to skip obvious non-text UI controls (scrollbars, buttons, sliders, etc.).
+        // Check AXRole to skip non-text UI controls and treat editable input fields strictly.
         let attr_role = make_cf_str("AXRole");
         let mut role_val: CFTypeRef = ptr::null();
         let mut is_non_text = false;
+        let mut is_single_line_input = false;
+        let mut is_any_editable_input = false;
         if AXUIElementCopyAttributeValue(focused, attr_role, &mut role_val) == K_AX_ERROR_SUCCESS
             && !role_val.is_null()
         {
@@ -643,7 +701,14 @@ fn read_ax_selected_text() -> AxSelection {
                         | "AXTabGroup"
                         | "AXToolbar"
                         | "AXGrowArea"
+                        | "AXLink"
+                        | "AXImage"
                 );
+                is_single_line_input = matches!(
+                    role.as_str(),
+                    "AXTextField" | "AXComboBox" | "AXSearchField"
+                );
+                is_any_editable_input = is_single_line_input || role == "AXTextArea";
             }
             CFRelease(role_val);
         }
@@ -651,7 +716,9 @@ fn read_ax_selected_text() -> AxSelection {
 
         if is_non_text {
             CFRelease(focused);
-            return AxSelection::UnsupportedOrNonText(true);
+            return AxSelection::UnsupportedOrNonText {
+                skip_fallback: true,
+            };
         }
 
         let attr_sel = make_cf_str("AXSelectedText");
@@ -666,12 +733,17 @@ fn read_ax_selected_text() -> AxSelection {
             if let Some(raw) = text_opt {
                 let trimmed = raw.trim();
                 if !trimmed.is_empty() && trimmed.chars().count() <= 4000 {
-                    return AxSelection::Text(trimmed.to_string());
+                    return AxSelection::Text {
+                        text: trimmed.to_string(),
+                        is_single_line_input,
+                    };
                 }
                 return AxSelection::Empty;
             }
         }
 
-        AxSelection::UnsupportedOrNonText(false)
+        AxSelection::UnsupportedOrNonText {
+            skip_fallback: is_any_editable_input,
+        }
     }
 }
