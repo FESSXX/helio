@@ -11,6 +11,7 @@ use tokio::task::JoinHandle;
 use crate::config::AppConfig;
 use crate::history::HistoryStore;
 use crate::macos;
+use crate::selection_badge;
 use crate::theme::{Density, PaletteId, build_themes, glass_tokens, pos_badge_colors};
 use crate::translate::{
     ClauseItem, DEFAULT_API_BASE, DictCard, GlossAnalysis, GlossItem, LangCode, ModelChoice,
@@ -2261,6 +2262,16 @@ impl HelioApp {
                                 }
                             });
                             if ui
+                                .switch(
+                                    &mut self.config.auto_selection_icon,
+                                    "跨应用划词/双击自动弹出悬浮小图标（点击即译）",
+                                )
+                                .changed()
+                            {
+                                selection_badge::set_enabled(self.config.auto_selection_icon);
+                                config_dirty = true;
+                            }
+                            if ui
                                 .switch(&mut self.auto_dict_card, "划单词自动显示精简词典卡片")
                                 .changed()
                             {
@@ -2667,6 +2678,7 @@ impl HelioApp {
                                     self.config.save();
                                     macos::set_window_opacity(1.0);
                                     macos::set_window_floating(false);
+                                    selection_badge::set_enabled(self.config.auto_selection_icon);
                                     retheme = true;
                                     self.pending_toast = Some(String::from("已恢复全部默认设置"));
                                 }
@@ -2988,6 +3000,7 @@ impl App for HelioApp {
         }
         if self.tray.is_none() {
             self.tray = HelioTray::init(self.bridge.clone());
+            selection_badge::init(self.bridge.clone(), self.config.auto_selection_icon);
         }
         if !self.titlebar_applied {
             macos::apply_unified_titlebar();

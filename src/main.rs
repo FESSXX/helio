@@ -2,6 +2,7 @@ mod app;
 mod config;
 mod history;
 mod macos;
+mod selection_badge;
 mod theme;
 mod translate;
 mod tray;
