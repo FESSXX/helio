@@ -430,57 +430,105 @@ where
     }
 
     let mut stream = resp.bytes_stream();
-    let mut line_buf = String::new();
-    let mut full = String::new();
-    let mut inside_think = false;
+    let mut parser = SseStreamParser::new();
 
     while let Some(item) = stream.next().await {
         let bytes = item.map_err(|e| format!("读取流失败: {e}"))?;
         let chunk_str = String::from_utf8_lossy(&bytes);
-        line_buf.push_str(&chunk_str);
-
-        while let Some(pos) = line_buf.find('\n') {
-            let line = line_buf[..pos].trim().to_string();
-            line_buf.drain(..=pos);
-
-            let Some(data) = line.strip_prefix("data: ") else {
-                continue;
-            };
-            if data == "[DONE]" {
-                return Ok(strip_think(&full));
-            }
-            let Ok(v) = serde_json::from_str::<Value>(data) else {
-                continue;
-            };
-            let delta = v
-                .get("choices")
-                .and_then(|c| c.as_array())
-                .and_then(|arr| arr.first())
-                .and_then(|c| c.get("delta"))
-                .and_then(|d| d.get("content"))
-                .and_then(|s| s.as_str());
-
-            if let Some(piece) = delta {
-                if piece.contains("<think>") {
-                    inside_think = true;
-                }
-                if inside_think {
-                    if let Some((_, after)) = piece.split_once("</think>") {
-                        inside_think = false;
-                        if !after.is_empty() {
-                            full.push_str(after);
-                            on_chunk(after);
-                        }
-                    }
-                } else {
-                    full.push_str(piece);
-                    on_chunk(piece);
-                }
-            }
+        if let Some(done_text) = parser.push_chunk(&chunk_str, &mut on_chunk) {
+            return Ok(done_text);
         }
     }
 
-    Ok(strip_think(&full))
+    parser.finish(&mut on_chunk)
+}
+
+/// Strict SSE stream parser shared by text and image streaming endpoints.
+/// Requires either `data: [DONE]` or a non-empty `choices[0].finish_reason` before considering
+/// the translation complete; premature HTTP EOF returns an explicit error so truncated partial
+/// sentences are flagged in UI and never recorded into history as complete translations.
+struct SseStreamParser {
+    line_buf: String,
+    full: String,
+    inside_think: bool,
+    saw_finish: bool,
+}
+
+impl SseStreamParser {
+    fn new() -> Self {
+        Self {
+            line_buf: String::new(),
+            full: String::new(),
+            inside_think: false,
+            saw_finish: false,
+        }
+    }
+
+    fn process_line<F: FnMut(&str)>(&mut self, raw_line: &str, on_chunk: &mut F) -> bool {
+        let line = raw_line.trim();
+        let Some(rest) = line.strip_prefix("data:") else {
+            return false;
+        };
+        let data = rest.trim();
+        if data == "[DONE]" {
+            self.saw_finish = true;
+            return true;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(data) else {
+            return false;
+        };
+        if v.pointer("/choices/0/finish_reason")
+            .and_then(|r| r.as_str())
+            .is_some_and(|r| !r.is_empty())
+        {
+            self.saw_finish = true;
+        }
+        let delta = v
+            .pointer("/choices/0/delta/content")
+            .and_then(|s| s.as_str());
+        if let Some(piece) = delta {
+            if piece.contains("<think>") {
+                self.inside_think = true;
+            }
+            if self.inside_think {
+                if let Some((_, after)) = piece.split_once("</think>") {
+                    self.inside_think = false;
+                    if !after.is_empty() {
+                        self.full.push_str(after);
+                        on_chunk(after);
+                    }
+                }
+            } else {
+                self.full.push_str(piece);
+                on_chunk(piece);
+            }
+        }
+        false
+    }
+
+    fn push_chunk<F: FnMut(&str)>(&mut self, chunk_str: &str, on_chunk: &mut F) -> Option<String> {
+        self.line_buf.push_str(chunk_str);
+        while let Some(pos) = self.line_buf.find('\n') {
+            let line = self.line_buf[..pos].to_string();
+            self.line_buf.drain(..=pos);
+            if self.process_line(&line, on_chunk) {
+                return Some(strip_think(&self.full));
+            }
+        }
+        None
+    }
+
+    fn finish<F: FnMut(&str)>(mut self, on_chunk: &mut F) -> Result<String, String> {
+        if !self.line_buf.trim().is_empty() {
+            let rem = std::mem::take(&mut self.line_buf);
+            let _ = self.process_line(&rem, on_chunk);
+        }
+        if self.saw_finish {
+            Ok(strip_think(&self.full))
+        } else {
+            Err(String::from("服务端提前结束连接（未收到流结束标志）"))
+        }
+    }
 }
 
 /// Downscale oversized PNG captures (e.g. 4K/5K Retina) to at most `max_dim` px on the long side
@@ -510,6 +558,20 @@ fn downscale_png_for_vision(png_bytes: &[u8], max_dim: u32) -> Vec<u8> {
             let mut out = Vec::with_capacity((sw * sh * 4) as usize);
             for c in bytes.chunks_exact(3) {
                 out.extend_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity((sw * sh * 4) as usize);
+            for &g in bytes {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity((sw * sh * 4) as usize);
+            for c in bytes.chunks_exact(2) {
+                out.extend_from_slice(&[c[0], c[0], c[0], c[1]]);
             }
             out
         }
@@ -545,23 +607,35 @@ fn downscale_png_for_vision(png_bytes: &[u8], max_dim: u32) -> Vec<u8> {
         }
     }
 
+    let is_gray = matches!(info.color_type, png::ColorType::Grayscale);
     let mut out_png = Vec::new();
     {
         let mut enc = png::Encoder::new(&mut out_png, dw, dh);
-        enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
-        let Ok(mut w) = enc.write_header() else {
-            return png_bytes.to_vec();
-        };
-        if w.write_image_data(&dst).is_err() {
-            return png_bytes.to_vec();
+        if is_gray {
+            enc.set_color(png::ColorType::Grayscale);
+            let gray: Vec<u8> = dst.chunks_exact(4).map(|c| c[0]).collect();
+            let Ok(mut w) = enc.write_header() else {
+                return png_bytes.to_vec();
+            };
+            if w.write_image_data(&gray).is_err() {
+                return png_bytes.to_vec();
+            }
+        } else {
+            enc.set_color(png::ColorType::Rgb);
+            let mut rgb = Vec::with_capacity((dw * dh * 3) as usize);
+            for c in dst.chunks_exact(4) {
+                rgb.extend_from_slice(&c[..3]);
+            }
+            let Ok(mut w) = enc.write_header() else {
+                return png_bytes.to_vec();
+            };
+            if w.write_image_data(&rgb).is_err() {
+                return png_bytes.to_vec();
+            }
         }
     }
-    if out_png.len() < png_bytes.len() {
-        out_png
-    } else {
-        png_bytes.to_vec()
-    }
+    out_png
 }
 
 /// Stream multimodal image translation (PNG bytes -> OpenAI `image_url` base64 data URL).
@@ -623,34 +697,17 @@ where
     }
 
     let mut stream = resp.bytes_stream();
-    let mut line_buf = String::new();
-    let mut full = String::new();
+    let mut parser = SseStreamParser::new();
 
     while let Some(item) = stream.next().await {
         let bytes = item.map_err(|e| format!("读取流失败: {e}"))?;
-        line_buf.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(pos) = line_buf.find('\n') {
-            let line = line_buf[..pos].trim().to_string();
-            line_buf.drain(..=pos);
-            let Some(data) = line.strip_prefix("data: ") else {
-                continue;
-            };
-            if data == "[DONE]" {
-                return Ok(strip_think(&full));
-            }
-            if let Ok(v) = serde_json::from_str::<Value>(data) {
-                if let Some(piece) = v
-                    .pointer("/choices/0/delta/content")
-                    .and_then(|s| s.as_str())
-                {
-                    full.push_str(piece);
-                    on_chunk(piece);
-                }
-            }
+        let chunk_str = String::from_utf8_lossy(&bytes);
+        if let Some(done_text) = parser.push_chunk(&chunk_str, &mut on_chunk) {
+            return Ok(done_text);
         }
     }
 
-    Ok(strip_think(&full))
+    parser.finish(&mut on_chunk)
 }
 
 /// Quick connectivity & latency probe against the configured OpenAI-compatible endpoint.
@@ -1033,5 +1090,61 @@ mod tests {
         );
         // Missing key must fail strict check so 2B escalates cleanly to 35B
         assert!(parse_ocr_json_strict(r#"{"0":"蓝门"}"#, 2).is_err());
+    }
+
+    #[test]
+    fn test_sse_parser_rejects_premature_eof_and_accepts_done_or_finish_reason() {
+        // Premature EOF without [DONE] or finish_reason MUST return Err so partial text is not saved to history
+        let mut p1 = SseStreamParser::new();
+        let mut seen = String::new();
+        assert!(p1
+            .push_chunk(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"票号 83，\"},\"finish_reason\":null}]}\n\n",
+                &mut |s| seen.push_str(s),
+            )
+            .is_none());
+        assert_eq!(seen, "票号 83，");
+        assert!(p1.finish(&mut |_| {}).is_err());
+
+        // Stream ending with finish_reason="stop" succeeds cleanly even if [DONE] is omitted
+        let mut p2 = SseStreamParser::new();
+        assert!(p2
+            .push_chunk(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"完整译文\"},\"finish_reason\":\"stop\"}]}\n\n",
+                &mut |_| {},
+            )
+            .is_none());
+        assert_eq!(p2.finish(&mut |_| {}).unwrap(), "完整译文");
+
+        // Stream ending with data: [DONE] succeeds immediately
+        let mut p3 = SseStreamParser::new();
+        let done = p3.push_chunk(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\ndata: [DONE]\n",
+            &mut |_| {},
+        );
+        assert_eq!(done.as_deref(), Some("你好"));
+    }
+
+    #[test]
+    fn test_downscale_png_for_vision_handles_grayscale_images() {
+        // Build a 2000x100 grayscale PNG with synthetic gradient so downscaling actually shrinks it
+        let (w, h) = (2000u32, 100u32);
+        let mut pixels = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                pixels.push(((x.wrapping_mul(37) ^ y.wrapping_mul(17)) & 0xff) as u8);
+            }
+        }
+        let mut orig = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut orig, w, h);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&pixels).unwrap();
+        }
+        let scaled = downscale_png_for_vision(&orig, 800);
+        let decoder = png::Decoder::new(std::io::Cursor::new(&scaled));
+        let reader = decoder.read_info().unwrap();
+        assert!(reader.info().width <= 800);
     }
 }

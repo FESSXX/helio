@@ -346,6 +346,19 @@ impl Widget for ThemeSwatch {
     }
 }
 
+static GLOBAL_SHOT_CAPTURE_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+/// Advance and return the global screenshot capture generation so `⌥S`, tray, button capture,
+/// and image paste all share one monotonic order and stale capture callbacks can never overwrite newer images.
+pub fn next_screenshot_capture_gen() -> u64 {
+    GLOBAL_SHOT_CAPTURE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+}
+
+fn current_screenshot_capture_gen() -> u64 {
+    GLOBAL_SHOT_CAPTURE_GEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Completely isolated Screenshot OCR & In-Place Overlay session state.
 /// Holds its own target language, OCR blocks cache, original/rendered PNGs, text result,
 /// status/error, generation counter, and async task handle — zero state sharing with TextSession.
@@ -362,7 +375,6 @@ struct ScreenshotSession {
     error_msg: Option<String>,
     streaming: bool,
     req_id: u64,
-    capture_gen: u64,
     active_task: Option<JoinHandle<()>>,
 }
 
@@ -381,7 +393,6 @@ impl ScreenshotSession {
             error_msg: None,
             streaming: false,
             req_id: 0,
-            capture_gen: 0,
             active_task: None,
         }
     }
@@ -790,8 +801,7 @@ impl HelioApp {
 
     fn trigger_screenshot_capture(&mut self) {
         self.rail_page = RailPage::Screenshot;
-        self.shot.capture_gen += 1;
-        let capture_gen = self.shot.capture_gen;
+        let capture_gen = next_screenshot_capture_gen();
         self.shot.status = String::from("框选区域中…");
         self.shot.error_msg = None;
         let bridge = self.bridge.clone();
@@ -897,6 +907,8 @@ impl HelioApp {
         if let Some(handle) = self.shot.active_task.take() {
             handle.abort();
         }
+        // Invalidate any earlier in-flight region capture so an older ⌥S cannot overwrite a newer paste
+        let _ = next_screenshot_capture_gen();
         self.rail_page = RailPage::Screenshot;
         self.shot.req_id += 1;
         let req_id = self.shot.req_id;
@@ -948,25 +960,31 @@ impl HelioApp {
         });
 
         self.shot.active_task = Some(self.rt.spawn(async move {
+            let t_total = std::time::Instant::now();
             // Pipeline 1 (OS-native OCR): macOS Apple Vision (+ CoreText in-place overlay) /
             // Windows WinRT Windows.Media.Ocr / Linux Tesseract
             if ocr_provider != OcrProvider::VisionLlm {
+                let t_ocr = std::time::Instant::now();
                 let ocr_res = {
                     let bytes_clone = png_bytes.clone();
                     tokio::task::spawn_blocking(move || ocr::run_system_native_ocr(&bytes_clone))
                         .await
                         .unwrap_or_else(|e| Err(format!("OCR 线程异常: {e}")))
                 };
+                let ocr_ms = t_ocr.elapsed().as_millis();
 
                 match ocr_res {
                     Ok(ocr::NativeOcrOutcome::PositionedBlocks(blocks)) if !blocks.is_empty() => {
+                        let block_count = blocks.len();
                         bridge.push(AsyncEvent::ScreenshotOcrBlocksReady {
                             req_id,
                             blocks: blocks.clone(),
                         });
                         let texts: Vec<String> = blocks.iter().map(|b| b.text.clone()).collect();
+                        let t_batch = std::time::Instant::now();
                         match translate_ocr_blocks(&api_base, &api_key, &texts, target_lang).await {
                             Ok(translated_list) => {
+                                let batch_ms = t_batch.elapsed().as_millis();
                                 let render_blocks: Vec<macos::RenderBlock> = blocks
                                     .iter()
                                     .zip(translated_list.iter())
@@ -980,6 +998,7 @@ impl HelioApp {
                                     .collect();
                                 let full_text = translated_list.join("\n");
                                 let orig_for_render = png_bytes.clone();
+                                let t_render = std::time::Instant::now();
                                 let rendered = tokio::task::spawn_blocking(move || {
                                     let png = macos::render_in_place_overlay(
                                         &orig_for_render,
@@ -992,6 +1011,11 @@ impl HelioApp {
                                 })
                                 .await
                                 .unwrap_or_else(|e| Err(format!("渲染线程异常: {e}")));
+                                let render_ms = t_render.elapsed().as_millis();
+                                eprintln!(
+                                    "[helio-ocr] req={req_id} path=native blocks={block_count} ocr={ocr_ms}ms batch={batch_ms}ms render={render_ms}ms total={}ms",
+                                    t_total.elapsed().as_millis()
+                                );
 
                                 match rendered {
                                     Ok((rendered_png, rendered_preview)) => {
@@ -1217,7 +1241,7 @@ impl HelioApp {
                 AsyncEvent::ScreenshotCaptured {
                     capture_gen,
                     png_bytes,
-                } if capture_gen == 0 || capture_gen == self.shot.capture_gen => {
+                } if capture_gen == current_screenshot_capture_gen() => {
                     if self.display_mode == DisplayMode::Compact {
                         self.enter_editorial();
                     }
@@ -1226,7 +1250,7 @@ impl HelioApp {
                 AsyncEvent::ScreenshotCancelled {
                     capture_gen,
                     message,
-                } if capture_gen == 0 || capture_gen == self.shot.capture_gen => {
+                } if capture_gen == current_screenshot_capture_gen() => {
                     self.shot.status = message;
                 }
                 AsyncEvent::ScreenshotOrigPreviewReady { req_id, preview }
@@ -1894,12 +1918,17 @@ impl HelioApp {
     // SHEET PAGES (All live seamlessly inside ONE floating white sheet!)
     // =========================================================================
     fn render_translate_page(&mut self, ui: &mut Ui<'_>) {
-        // Unified 48px Sheet Top Bar (px=24 grid)
+        let (win_w, _) = ui.window_size();
+        let narrow = win_w < 640.0;
+        let very_narrow = win_w < 540.0;
+        let hpad: f32 = if narrow { 12.0 } else { 24.0 };
+
+        // Unified Sheet Top Bar — adapts cleanly down to 480×340 without clipping right-hand buttons
         ui.row()
             .w_fill()
-            .h(48)
-            .px(24)
-            .gap(8)
+            .h(if very_narrow { 44 } else { 48 })
+            .px(hpad)
+            .gap(if narrow { 4 } else { 8 })
             .items_center()
             .children(|ui| {
                 self.render_lang_source_btn(ui);
@@ -1918,11 +1947,13 @@ impl HelioApp {
 
                 ui.spacer();
 
-                // Native CPUI animated sliding pill tabs (Natural / Technical / Concise)
-                if ui.tabs(&mut self.style, &TranslateStyle::ALL).changed() {
-                    self.save_config();
-                    if !self.source.trim().is_empty() {
-                        self.start_translation();
+                if !very_narrow {
+                    // Native CPUI animated sliding pill tabs (Natural / Technical / Concise)
+                    if ui.tabs(&mut self.style, &TranslateStyle::ALL).changed() {
+                        self.save_config();
+                        if !self.source.trim().is_empty() {
+                            self.start_translation();
+                        }
                     }
                 }
 
@@ -1938,6 +1969,23 @@ impl HelioApp {
                     self.enter_compact();
                 }
             });
+
+        if very_narrow {
+            ui.row()
+                .w_fill()
+                .h(34)
+                .px(hpad)
+                .pb(4)
+                .items_center()
+                .children(|ui| {
+                    if ui.tabs(&mut self.style, &TranslateStyle::ALL).changed() {
+                        self.save_config();
+                        if !self.source.trim().is_empty() {
+                            self.start_translation();
+                        }
+                    }
+                });
+        }
 
         ui.separator();
 
@@ -2153,16 +2201,18 @@ impl HelioApp {
 
         ui.separator();
 
-        // Clean borderless single-row sheet footer (unified h=48, px=24)
+        // Clean borderless single-row sheet footer (adapts cleanly down to 480×340)
         ui.row()
             .w_fill()
             .h(48)
-            .px(24)
-            .gap(8)
+            .px(hpad)
+            .gap(if narrow { 4 } else { 8 })
             .items_center()
             .children(|ui| {
                 if self.dict_card.is_none() {
-                    let g_label = if self.gloss_open {
+                    let g_label = if narrow {
+                        if self.gloss_open { "关闭逐词" } else { "逐词" }
+                    } else if self.gloss_open {
                         "关闭逐词高亮"
                     } else {
                         "原文逐词高亮"
@@ -2182,7 +2232,14 @@ impl HelioApp {
                 }
 
                 let starred = self.vocab.contains(self.source.trim());
-                let star_btn = if starred {
+                let star_btn = if very_narrow {
+                    let b = ui
+                        .button(if starred { "已收藏" } else { "收藏" })
+                        .icon(IconName::Star)
+                        .icon_only()
+                        .small();
+                    if starred { b } else { b.ghost() }
+                } else if starred {
                     ui.button("已收藏").icon(IconName::Star).small()
                 } else {
                     ui.button("收藏").icon(IconName::Star).ghost().small()
@@ -2194,7 +2251,7 @@ impl HelioApp {
                 ui.spacer();
 
                 if ui
-                    .button("替换原文")
+                    .button(if narrow { "替换" } else { "替换原文" })
                     .icon(IconName::Replace)
                     .ghost()
                     .small()
@@ -2207,7 +2264,7 @@ impl HelioApp {
                 }
 
                 if ui
-                    .button("复制译文")
+                    .button(if narrow { "复制" } else { "复制译文" })
                     .icon(IconName::Copy)
                     .small()
                     .tooltip("复制当前译文 (⌘⇧C)")
@@ -2501,28 +2558,51 @@ impl HelioApp {
         let mut star_item: Option<(String, String)> = None;
         let query = self.history_query.trim().to_lowercase();
 
-        // Unified 48px Sheet Top Bar (px=24 grid — zero double header!)
+        let (win_w, _) = ui.window_size();
+        let narrow = win_w < 640.0;
+        let very_narrow = win_w < 540.0;
+        let hpad: f32 = if narrow { 12.0 } else { 24.0 };
+        let search_w: f32 = if very_narrow {
+            (win_w - 240.0).clamp(110.0, 170.0)
+        } else {
+            220.0
+        };
+
+        // Unified 48px Sheet Top Bar (adapts cleanly down to 480×340 without heading overflow!)
         ui.row()
             .w_fill()
             .h(48)
-            .px(24)
+            .px(hpad)
             .items_center()
-            .gap(10)
+            .gap(if narrow { 6 } else { 10 })
             .children(|ui| {
-                ui.heading(format!("翻译历史 ({})", self.history.items.len()));
+                if very_narrow {
+                    ui.text(format!("历史 ({})", self.history.items.len()))
+                        .font_semibold()
+                        .truncate();
+                } else {
+                    ui.heading(format!("翻译历史 ({})", self.history.items.len()));
+                }
                 ui.spacer();
                 ui.text_input(&mut self.history_query)
-                    .w(220)
+                    .w(search_w)
                     .small()
-                    .placeholder("搜索原文或译文…");
+                    .placeholder(if very_narrow { "搜索…" } else { "搜索原文或译文…" });
                 if !self.history.items.is_empty() {
-                    if ui
-                        .button("清空")
-                        .icon(IconName::Trash)
-                        .ghost()
-                        .small()
-                        .clicked()
-                    {
+                    let clear_btn = if very_narrow {
+                        ui.button("清空")
+                            .icon(IconName::Trash)
+                            .icon_only()
+                            .ghost()
+                            .small()
+                            .tooltip("清空翻译历史")
+                    } else {
+                        ui.button("清空")
+                            .icon(IconName::Trash)
+                            .ghost()
+                            .small()
+                    };
+                    if clear_btn.clicked() {
                         clear_all = true;
                     }
                 }
@@ -4071,8 +4151,11 @@ mod tests {
     fn screenshot_session_defaults_are_clean_and_isolated() {
         let shot = ScreenshotSession::new();
         assert_eq!(shot.req_id, 0);
-        assert_eq!(shot.capture_gen, 0);
         assert_eq!(shot.target_lang, LangCode::Zh);
+        let g1 = next_screenshot_capture_gen();
+        let g2 = next_screenshot_capture_gen();
+        assert!(g2 > g1);
+        assert_eq!(current_screenshot_capture_gen(), g2);
         assert!(shot.orig_png.is_none());
         assert!(shot.rendered_png.is_none());
         assert!(shot.ocr_blocks.is_empty());

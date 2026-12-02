@@ -887,14 +887,20 @@ fn post_cmd_c_cgevent() {
 #[cfg(target_os = "macos")]
 struct PasteboardSnapshot {
     entries: Vec<(objc2::rc::Retained<objc2_app_kit::NSPasteboardType>, Vec<u8>)>,
+    complete: bool,
 }
 
 #[cfg(target_os = "macos")]
 fn snapshot_pasteboard() -> PasteboardSnapshot {
     use objc2_app_kit::NSPasteboard;
 
+    const MAX_ITEM_BYTES: usize = 256 * 1024 * 1024;
+    const MAX_TOTAL_BYTES: usize = 512 * 1024 * 1024;
+
     let pb = NSPasteboard::generalPasteboard();
     let mut entries = Vec::new();
+    let mut total_bytes: usize = 0;
+    let mut complete = true;
     if let Some(types) = pb.types() {
         for ty in types.iter() {
             // Skip transient/lazy promise types; preserve all real concrete payloads (PNG/TIFF/text/RTF/etc.)
@@ -903,14 +909,21 @@ fn snapshot_pasteboard() -> PasteboardSnapshot {
                 continue;
             }
             if let Some(data) = pb.dataForType(&ty) {
-                let bytes = data.to_vec();
-                if !bytes.is_empty() && bytes.len() <= 32 * 1024 * 1024 {
-                    entries.push((ty, bytes));
+                let len = data.len();
+                if len == 0 {
+                    continue;
                 }
+                if len > MAX_ITEM_BYTES || total_bytes.saturating_add(len) > MAX_TOTAL_BYTES {
+                    complete = false;
+                    continue;
+                }
+                let bytes = data.to_vec();
+                total_bytes = total_bytes.saturating_add(bytes.len());
+                entries.push((ty, bytes));
             }
         }
     }
-    PasteboardSnapshot { entries }
+    PasteboardSnapshot { entries, complete }
 }
 
 #[cfg(target_os = "macos")]
@@ -918,6 +931,9 @@ fn restore_pasteboard(snap: &PasteboardSnapshot, expected_change_count: isize) {
     use objc2_app_kit::NSPasteboard;
     use objc2_foundation::NSData;
 
+    if !snap.complete {
+        return;
+    }
     let pb = NSPasteboard::generalPasteboard();
     // Never overwrite if the user manually copied something new in the meantime.
     if pb.changeCount() != expected_change_count {
@@ -941,49 +957,70 @@ pub fn grab_selected_text() -> Option<String> {
         return Some(ax_text);
     }
 
-    // 2. Fallback: preserve ALL pasteboard types (including PNG/TIFF images!) across synthetic Cmd+C.
+    // 2. macOS non-destructive Cmd+C fallback:
+    // Observe NSPasteboard.changeCount() directly WITHOUT overwriting the clipboard with a sentinel!
+    // When there is NO selection, changeCount stays untouched and the user's clipboard (even 100MB+
+    // PNG/TIFF images or promise items) is NEVER mutated at all.
     #[cfg(target_os = "macos")]
-    let pb_snap = snapshot_pasteboard();
+    {
+        let before_count = pasteboard_change_count();
+        let pb_snap = snapshot_pasteboard();
 
-    let mut clipboard = arboard::Clipboard::new().ok()?;
-    #[cfg(not(target_os = "macos"))]
-    let previous = clipboard.get_text().ok();
+        // Primary synthetic copy: instant native CoreGraphics Cmd+C (<2ms).
+        post_cmd_c_cgevent();
 
-    let sentinel = format!(
-        "__helio_grab_{}__",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    );
-    let _ = clipboard.set_text(&sentinel);
-
-    #[cfg(target_os = "macos")]
-    let count_after_sentinel = pasteboard_change_count();
-
-    // Primary synthetic copy: instant native CoreGraphics Cmd+C (<2ms, needs only Accessibility permission).
-    #[cfg(target_os = "macos")]
-    post_cmd_c_cgevent();
-
-    let mut grabbed = None;
-    for _ in 0..8 {
-        thread::sleep(Duration::from_millis(20));
-        if let Ok(cur) = clipboard.get_text() {
-            if cur != sentinel && !cur.trim().is_empty() {
-                grabbed = Some(cur);
+        let mut changed = false;
+        for _ in 0..8 {
+            thread::sleep(Duration::from_millis(20));
+            if pasteboard_change_count() != before_count {
+                changed = true;
                 break;
             }
         }
+
+        // Secondary fallback: AppleScript System Events if CGEvent was blocked.
+        if !changed {
+            let _ = Command::new("osascript")
+                .args([
+                    "-e",
+                    "tell application \"System Events\" to keystroke \"c\" using command down",
+                ])
+                .output();
+            for _ in 0..6 {
+                thread::sleep(Duration::from_millis(25));
+                if pasteboard_change_count() != before_count {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+
+        // Nothing was copied (empty selection): leave the pasteboard 100% untouched!
+        if !changed {
+            return None;
+        }
+
+        let count_after_copy = pasteboard_change_count();
+        let grabbed = read_clipboard_text();
+        restore_pasteboard(&pb_snap, count_after_copy);
+        return grabbed;
     }
 
-    // Secondary fallback: AppleScript System Events if CGEvent was blocked.
-    if grabbed.is_none() {
-        let _ = Command::new("osascript")
-            .args([
-                "-e",
-                "tell application \"System Events\" to keystroke \"c\" using command down",
-            ])
-            .output();
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut clipboard = arboard::Clipboard::new().ok()?;
+        let previous = clipboard.get_text().ok();
+
+        let sentinel = format!(
+            "__helio_grab_{}__",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let _ = clipboard.set_text(&sentinel);
+
+        let mut grabbed = None;
         for _ in 0..6 {
             thread::sleep(Duration::from_millis(25));
             if let Ok(cur) = clipboard.get_text() {
@@ -993,25 +1030,12 @@ pub fn grab_selected_text() -> Option<String> {
                 }
             }
         }
-    }
 
-    // Restore original pasteboard (all types including PNG images!) if unchanged since our copy.
-    #[cfg(target_os = "macos")]
-    {
-        let count_now = pasteboard_change_count();
-        let expected = if grabbed.is_some() {
-            count_now
-        } else {
-            count_after_sentinel
-        };
-        restore_pasteboard(&pb_snap, expected);
+        if let Some(prev) = previous {
+            let _ = clipboard.set_text(prev);
+        }
+        grabbed
     }
-    #[cfg(not(target_os = "macos"))]
-    if let Some(prev) = previous {
-        let _ = clipboard.set_text(prev);
-    }
-
-    grabbed
 }
 
 /// Read current clipboard text directly (fallback if Accessibility permission isn't granted yet).

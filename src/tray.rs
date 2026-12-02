@@ -66,18 +66,19 @@ impl HelioTray {
                     crate::macos::show_and_activate_window_async();
                     bridge.push(AsyncEvent::TrayShowCompact);
                 } else if ev.id == id_shot {
+                    let capture_gen = crate::app::next_screenshot_capture_gen();
                     let b = bridge.clone();
                     thread::spawn(move || match crate::macos::capture_region_png() {
                         Ok(png_bytes) => {
                             crate::macos::show_and_activate_window_async();
                             b.push(AsyncEvent::ScreenshotCaptured {
-                                capture_gen: 0,
+                                capture_gen,
                                 png_bytes,
                             });
                         }
                         Err(msg) => {
                             b.push(AsyncEvent::ScreenshotCancelled {
-                                capture_gen: 0,
+                                capture_gen,
                                 message: msg,
                             });
                         }
