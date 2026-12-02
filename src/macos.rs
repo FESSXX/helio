@@ -486,7 +486,7 @@ pub fn snap_floating_near_cursor_async() {
     }
 
     extern "C" fn work(_: *mut c_void) {
-        snap_floating_near_cursor(380.0, 198.0);
+        snap_floating_near_cursor(396.0, 188.0);
     }
 
     unsafe {

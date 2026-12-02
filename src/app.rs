@@ -318,7 +318,7 @@ impl HelioApp {
             perm_screen_recording: macos::is_screen_recording_granted(),
             pending_toast: None,
             pending_auto_copy: None,
-            last_compact_height: 198.0,
+            last_compact_height: 188.0,
         }
     }
 
@@ -346,26 +346,26 @@ impl HelioApp {
 
     fn desired_compact_height(&self) -> f64 {
         if self.dict_card.is_some() {
-            return 332.0;
+            return 336.0;
         }
         if self.gloss_open && (!self.gloss_items.is_empty() || !self.gloss_clauses.is_empty()) {
-            return 356.0;
+            return 364.0;
         }
         let text = self.result.trim();
         if text.is_empty() {
-            return 198.0;
+            return 188.0;
         }
-        // Estimate wrapped lines at ~348px inner width (CJK ~21 chars/line, Latin ~40 chars/line)
+        // Estimate wrapped lines at ~364px inner width (CJK ~21 chars/line, Latin ~42 chars/line)
         let mut lines: f64 = 0.0;
         for para in text.lines() {
             let mut units: f64 = 0.0;
             for ch in para.chars() {
-                units += if ch.is_ascii() { 0.52 } else { 1.0 };
+                units += if ch.is_ascii() { 0.50 } else { 1.0 };
             }
             lines += (units / 21.0).ceil().max(1.0);
         }
-        // Fixed chrome (grab 10 + header 34 + src 32 + footer 36 + paddings/dividers 44 = ~156)
-        (164.0 + lines * 26.0).clamp(196.0, 356.0)
+        // Header 40 + source pill 34 + footer 40 + paddings 46 = ~160 fixed chrome
+        (162.0 + lines * 26.0).clamp(188.0, 364.0)
     }
 
     fn sync_compact_bubble_height(&mut self) {
@@ -375,7 +375,7 @@ impl HelioApp {
         let target = self.desired_compact_height();
         if (target - self.last_compact_height).abs() >= 18.0 {
             self.last_compact_height = target;
-            macos::resize_window_to(380.0, target, true);
+            macos::resize_window_to(396.0, target, true);
         }
     }
 
@@ -399,7 +399,7 @@ impl HelioApp {
         let h = self.desired_compact_height();
         self.last_compact_height = h;
         if was_editorial {
-            macos::resize_window_to(380.0, h, true);
+            macos::resize_window_to(396.0, h, true);
         } else {
             macos::set_window_floating(true);
         }
@@ -662,10 +662,10 @@ impl HelioApp {
                     self.source = text;
                     if self.config.hotkey_popup_mode == DisplayMode::Compact {
                         self.display_mode = DisplayMode::Compact;
-                        self.last_compact_height = 198.0;
+                        self.last_compact_height = 188.0;
                         macos::set_compact_window_chrome(true);
                         macos::set_compact_auto_dismiss(!self.config.always_on_top);
-                        macos::snap_floating_near_cursor(380.0, 198.0);
+                        macos::snap_floating_near_cursor(396.0, 188.0);
                     } else if self.display_mode != DisplayMode::Editorial {
                         self.enter_editorial();
                     }
@@ -2815,38 +2815,37 @@ impl HelioApp {
     }
 
     // =========================================================================
-    // COMPACT FLOATING BUBBLE (Bob / Easydict-grade sleek flush popover)
+    // COMPACT FLOATING BUBBLE 2.0 (Tonal Layering · Zero Rigid Table Lines)
     // =========================================================================
     fn render_compact_shell(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
         let starred = self.vocab.contains(self.source.trim());
 
         ui.column().fill().bg_surface().children(|ui| {
-            // Subtle centered drag grabber pill (8px) — zero heavy desktop traffic-light chrome
+            // Soft palette-tinted header strip (Sky / Mist / Mint / Paper / Midnight) with mini mascot
             ui.row()
                 .w_fill()
-                .h(10)
-                .pt(4)
-                .justify_center()
-                .items_center()
-                .children(|ui| {
-                    ui.row()
-                        .w(30)
-                        .h(3)
-                        .rounded_full()
-                        .bg(theme.border_strong.alpha(0.65));
-                });
-
-            // Compact top bar: Language selector + Pin + Gloss + Expand
-            ui.row()
-                .w_fill()
-                .h(34)
-                .px(10)
+                .h(40)
+                .px(12)
+                .bg(theme.background)
                 .items_center()
                 .gap(4)
                 .children(|ui| {
+                    if let Some(icon) = &self.app_icon {
+                        ui.image(icon).size(18.0, 18.0);
+                    }
                     self.render_lang_source_btn(ui);
-                    ui.text("→").text_sm().muted();
+                    if ui
+                        .button("互换")
+                        .icon(IconName::ArrowLeftRight)
+                        .icon_only()
+                        .ghost()
+                        .small()
+                        .tooltip("互换源语言与目标语言")
+                        .clicked()
+                    {
+                        self.swap_languages();
+                    }
                     self.render_lang_target_btn(ui);
 
                     ui.spacer();
@@ -2857,7 +2856,7 @@ impl HelioApp {
                             .icon_only()
                             .primary()
                             .small()
-                            .tooltip("已钉住置顶（点击取消后失焦自动收起）")
+                            .tooltip("已钉住置顶（取消后点外部自动收起）")
                     } else {
                         ui.button("钉住")
                             .icon(IconName::Pin)
@@ -2905,65 +2904,104 @@ impl HelioApp {
                     }
                 });
 
+            // Single subtle divider separating tinted header from clean floating white body
             ui.separator();
 
-            // Slim source preview or interactive hover-highlight gloss chips
-            let inline_compact_gloss =
-                self.gloss_open && !self.gloss_items.is_empty() && self.dict_card.is_none();
-            let preview = self.source.trim().replace('\n', " ");
-            if inline_compact_gloss {
-                ui.column().w_fill().px(14).py(8).children(|ui| {
-                    self.render_inline_source_gloss(ui, true);
-                });
-                ui.separator();
-            } else if !preview.is_empty() {
-                ui.row()
-                    .w_fill()
-                    .px(14)
-                    .py(6)
-                    .gap(6)
-                    .items_center()
-                    .children(|ui| {
-                        ui.text(&preview).text_sm().muted().truncate();
+            // Main content area: inset tonal source pill + crisp hero translation (ZERO extra lines!)
+            ui.scroll()
+                .fill()
+                .px(16)
+                .pt(12)
+                .pb(6)
+                .gap(10)
+                .children(|ui| {
+                    let inline_compact_gloss = self.gloss_open
+                        && !self.gloss_items.is_empty()
+                        && self.dict_card.is_none();
+                    let preview = self.source.trim().replace('\n', " ");
+
+                    if inline_compact_gloss {
+                        ui.column()
+                            .w_fill()
+                            .px(10)
+                            .py(8)
+                            .bg_muted()
+                            .rounded(9)
+                            .children(|ui| {
+                                self.render_inline_source_gloss(ui, true);
+                            });
+                    } else if !preview.is_empty() {
+                        ui.row()
+                            .w_fill()
+                            .pl(10)
+                            .pr(4)
+                            .py(4)
+                            .bg_muted()
+                            .rounded(8)
+                            .items_center()
+                            .gap(6)
+                            .children(|ui| {
+                                ui.text(&preview).text_sm().muted().truncate();
+                                ui.spacer();
+                                if ui
+                                    .button("朗读原文")
+                                    .icon(IconName::Volume)
+                                    .icon_only()
+                                    .ghost()
+                                    .small()
+                                    .tooltip("离线朗读原文")
+                                    .clicked()
+                                {
+                                    self.speak(&self.source);
+                                }
+                            });
+                    }
+
+                    ui.column().w_fill().px(2).gap(10).children(|ui| {
+                        self.render_hero_translation(ui);
                     });
-                ui.separator();
-            }
+                });
 
-            // Translation body (auto-sized height, scrollable when long)
-            ui.scroll().fill().px(14).py(10).gap(10).children(|ui| {
-                self.render_hero_translation(ui);
-            });
-
-            ui.separator();
-
-            // Direct compact quick-action footer (Speak / Star / Replace / Copy / More)
+            // Clean borderless floating action footer with crisp vector icons & confident Copy CTA
             ui.row()
                 .w_fill()
-                .h(36)
-                .px(10)
+                .h(40)
+                .px(12)
+                .pb(4)
                 .items_center()
                 .gap(4)
                 .children(|ui| {
-                    if ui
-                        .button("朗读")
-                        .icon(IconName::Volume)
-                        .icon_only()
-                        .ghost()
-                        .small()
-                        .tooltip("离线朗读原文")
-                        .clicked()
-                    {
-                        self.speak(&self.source);
+                    let star_btn = if starred {
+                        ui.button("已收藏")
+                            .icon(IconName::Star)
+                            .icon_only()
+                            .primary()
+                            .small()
+                            .tooltip("从生词本移除")
+                    } else {
+                        ui.button("收藏")
+                            .icon(IconName::Star)
+                            .icon_only()
+                            .ghost()
+                            .small()
+                            .tooltip("收藏到生词本")
+                    };
+                    if star_btn.clicked() {
+                        self.toggle_star_current();
                     }
 
-                    if ui
-                        .button(if starred { "★" } else { "☆" })
-                        .ghost()
-                        .small()
-                        .tooltip(if starred { "取消收藏" } else { "收藏到生词本" })
-                        .clicked()
-                    {
-                        self.toggle_star_current();
+                    if !self.result.trim().is_empty() {
+                        if ui
+                            .button("朗读译文")
+                            .icon(IconName::Volume)
+                            .icon_only()
+                            .ghost()
+                            .small()
+                            .tooltip("离线朗读译文")
+                            .clicked()
+                        {
+                            self.speak(&self.result);
+                        }
                     }
 
                     if ui
@@ -2979,22 +3017,15 @@ impl HelioApp {
                         }
                     }
 
-                    ui.spacer();
-
                     let more = ui
                         .button("更多")
                         .icon(IconName::More)
                         .icon_only()
                         .ghost()
                         .small()
-                        .tooltip("更多功能")
+                        .tooltip("更多操作")
                         .response();
                     ui.dropdown_menu(&more).children(|ui| {
-                        if ui.menu_item("朗读译文").icon(IconName::Volume).clicked() {
-                            if !self.result.trim().is_empty() {
-                                self.speak(&self.result);
-                            }
-                        }
                         if ui
                             .menu_item("从剪贴板翻译")
                             .icon(IconName::Clipboard)
@@ -3013,12 +3044,20 @@ impl HelioApp {
                             self.enter_editorial();
                             self.trigger_screenshot_capture();
                         }
+                        if ui
+                            .menu_item("重新翻译")
+                            .icon(IconName::Refresh)
+                            .clicked()
+                        {
+                            self.start_translation();
+                        }
                     });
+
+                    ui.spacer();
 
                     if ui
                         .button("复制")
                         .icon(IconName::Copy)
-                        .ghost()
                         .small()
                         .tooltip("复制译文 (⌘⇧C)")
                         .clicked()
@@ -3099,7 +3138,7 @@ impl App for HelioApp {
                 macos::set_compact_auto_dismiss(!self.config.always_on_top);
                 let h = self.desired_compact_height();
                 self.last_compact_height = h;
-                macos::resize_window_to(380.0, h, true);
+                macos::resize_window_to(396.0, h, true);
             } else if self.config.always_on_top {
                 macos::set_window_floating(true);
             }
