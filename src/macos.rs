@@ -147,6 +147,80 @@ pub fn apply_unified_titlebar() {
             );
         }
     }
+    install_native_quit_and_reopen_handlers();
+}
+
+/// Replace CPUI's `applicationShouldTerminate:` on the AppDelegate so **Dock → Quit** and **`⌘Q`**
+/// ALWAYS terminate Helio immediately (while clicking the red `🔴` Close button / `⌘W` still routes
+/// through `windowShouldClose:` → `close_requested()` to hide to the menu bar). Also hooks
+/// `applicationShouldHandleReopen:hasVisibleWindows:` so clicking the Dock icon reopens Helio!
+#[cfg(target_os = "macos")]
+fn install_native_quit_and_reopen_handlers() {
+    use objc2::ffi;
+    use objc2::runtime::{AnyObject, Bool, Imp, Sel};
+    use objc2::{class, msg_send, sel};
+    use std::ffi::c_char;
+    use std::sync::atomic::AtomicBool;
+
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if INSTALLED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    const NS_TERMINATE_NOW: usize = 1;
+
+    extern "C-unwind" fn helio_should_terminate(
+        _: *mut AnyObject,
+        _: Sel,
+        _: *mut AnyObject,
+    ) -> usize {
+        NS_TERMINATE_NOW
+    }
+
+    extern "C-unwind" fn helio_should_handle_reopen(
+        _: *mut AnyObject,
+        _: Sel,
+        _: *mut AnyObject,
+        has_visible: Bool,
+    ) -> Bool {
+        if !has_visible.as_bool() || !is_any_window_visible() {
+            show_and_activate_window();
+        }
+        Bool::YES
+    }
+
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let delegate: *mut AnyObject = msg_send![app, delegate];
+        if delegate.is_null() {
+            return;
+        }
+        let cls = ffi::object_getClass(delegate).cast_mut();
+
+        let term_imp: Imp = std::mem::transmute::<
+            extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> usize,
+            Imp,
+        >(helio_should_terminate);
+        let term_types = c"Q@:@".as_ptr().cast::<c_char>();
+        let _ = ffi::class_replaceMethod(
+            cls,
+            sel!(applicationShouldTerminate:),
+            term_imp,
+            term_types,
+        );
+
+        let reopen_imp: Imp = std::mem::transmute::<
+            extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, Bool) -> Bool,
+            Imp,
+        >(helio_should_handle_reopen);
+        let reopen_types = c"B@:@B".as_ptr().cast::<c_char>();
+        let _ = ffi::class_replaceMethod(
+            cls,
+            sel!(applicationShouldHandleReopen:hasVisibleWindows:),
+            reopen_imp,
+            reopen_types,
+        );
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -500,16 +574,19 @@ pub fn replace_selection_with_text(text: &str) {
 }
 
 /// Check whether any Helio window is currently visible on screen.
+/// Check whether Helio's main titled window is currently visible (ignoring NSStatusBarWindow & badge NSPanel).
 #[cfg(target_os = "macos")]
 pub fn is_any_window_visible() -> bool {
     use objc2::MainThreadMarker;
-    use objc2_app_kit::NSApplication;
+    use objc2_app_kit::{NSApplication, NSWindowStyleMask};
 
     let Some(mtm) = MainThreadMarker::new() else {
         return true;
     };
     let app = NSApplication::sharedApplication(mtm);
-    app.windows().iter().any(|w| w.isVisible())
+    app.windows()
+        .iter()
+        .any(|w| w.styleMask().contains(NSWindowStyleMask::Titled) && w.isVisible())
 }
 
 #[cfg(not(target_os = "macos"))]
