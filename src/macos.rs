@@ -39,12 +39,15 @@ pub fn should_auto_dismiss_compact() -> bool {
     is_any_window_visible()
 }
 
-/// Toggle lightweight popover chrome for Compact mode (hide red/yellow/green traffic lights &
-/// allow dragging anywhere on empty card background) vs. full Editorial window chrome.
+/// Toggle lightweight popover chrome for Compact mode (hide red/yellow/green traffic lights,
+/// allow dragging anywhere on empty card background, and float across all Spaces & Full-Screen
+/// apps without switching Spaces or stealing Dock activation) vs. full Editorial window chrome.
 #[cfg(target_os = "macos")]
 pub fn set_compact_window_chrome(compact: bool) {
     use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSWindowButton, NSWindowStyleMask};
+    use objc2_app_kit::{
+        NSApplication, NSWindowButton, NSWindowCollectionBehavior, NSWindowStyleMask,
+    };
 
     let Some(mtm) = MainThreadMarker::new() else {
         return;
@@ -64,6 +67,15 @@ pub fn set_compact_window_chrome(compact: bool) {
             }
         }
         win.setMovableByWindowBackground(compact);
+        if compact {
+            win.setCollectionBehavior(
+                NSWindowCollectionBehavior::CanJoinAllSpaces
+                    | NSWindowCollectionBehavior::FullScreenAuxiliary
+                    | NSWindowCollectionBehavior::IgnoresCycle,
+            );
+        } else {
+            win.setCollectionBehavior(NSWindowCollectionBehavior::Default);
+        }
     }
 }
 
@@ -220,6 +232,42 @@ fn install_native_quit_and_reopen_handlers() {
             reopen_imp,
             reopen_types,
         );
+
+        // Ensure WinitView always accepts first mouse so buttons inside the non-activating
+        // Compact floating bubble respond on the very first click without stealing Dock focus!
+        if let Some(mtm) = objc2::MainThreadMarker::new() {
+            let ns_app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+            for win in ns_app.windows().iter() {
+                if !win
+                    .styleMask()
+                    .contains(objc2_app_kit::NSWindowStyleMask::Titled)
+                {
+                    continue;
+                }
+                if let Some(cv) = win.contentView() {
+                    extern "C-unwind" fn always_accept_first_mouse(
+                        _: *mut AnyObject,
+                        _: Sel,
+                        _: *mut AnyObject,
+                    ) -> Bool {
+                        Bool::YES
+                    }
+                    let cv_ptr: *const AnyObject = (&*cv as *const objc2_app_kit::NSView).cast();
+                    let cv_cls = ffi::object_getClass(cv_ptr).cast_mut();
+                    let afm_imp: Imp = std::mem::transmute::<
+                        extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> Bool,
+                        Imp,
+                    >(always_accept_first_mouse);
+                    let afm_types = c"B@:@".as_ptr().cast::<c_char>();
+                    let _ = ffi::class_replaceMethod(
+                        cv_cls,
+                        sel!(acceptsFirstMouse:),
+                        afm_imp,
+                        afm_types,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -461,10 +509,10 @@ pub fn snap_floating_near_cursor(width: f64, height: f64) {
         }
         win.setLevel(NSFloatingWindowLevel);
         win.setFrame_display_animate(rect, true, false);
-        win.makeKeyAndOrderFront(None);
+        // Float cleanly above the active app / full-screen Space WITHOUT activating Helio's
+        // Dock app or stealing the macOS menu bar & Spaces focus!
+        win.orderFrontRegardless();
     }
-    #[allow(deprecated)]
-    app.activateIgnoringOtherApps(true);
 }
 
 #[cfg(not(target_os = "macos"))]

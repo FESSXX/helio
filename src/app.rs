@@ -386,6 +386,7 @@ impl HelioApp {
         macos::set_compact_auto_dismiss(false);
         if was_compact {
             macos::resize_window_to(840.0, 600.0, self.config.always_on_top);
+            macos::show_and_activate_window();
         }
         self.save_config();
     }
@@ -1627,7 +1628,7 @@ impl HelioApp {
         let has_rendered = self.screenshot_rendered_bitmap.is_some();
         let has_orig = self.screenshot_orig_bitmap.is_some();
 
-        // Unified 48px Sheet Top Bar (single header — zero double-header clutter!)
+        // Unified 48px Sheet Top Bar (compact single-line layout — zero wrapping or tab clipping!)
         ui.row()
             .w_fill()
             .h(48)
@@ -1635,13 +1636,8 @@ impl HelioApp {
             .items_center()
             .gap(8)
             .children(|ui| {
-                ui.heading("截图原位翻译");
-                ui.text("→").text_sm().muted();
+                ui.text("译为").text_sm().muted();
                 self.render_lang_target_btn(ui);
-                if !self.status.is_empty() {
-                    ui.text(&self.status).text_sm().muted().truncate();
-                }
-                ui.spacer();
 
                 if has_orig {
                     if has_rendered {
@@ -1666,6 +1662,8 @@ impl HelioApp {
                         );
                     }
                 }
+
+                ui.spacer();
 
                 if ui
                     .button("粘贴图片")
@@ -1733,18 +1731,25 @@ impl HelioApp {
                     };
 
                     if let Some(bmp) = active_bmp {
-                        let (w, h) = bmp.size();
-                        let max_w = 640.0_f32;
-                        let aspect = if w > 0 { h as f32 / w as f32 } else { 0.56 };
-                        let disp_h = (max_w * aspect).clamp(140.0, 380.0);
+                        // Uniform aspect-ratio Contain fit: converts @2x Retina pixels to logical
+                        // points and scales uniformly inside 660×380 without ever cropping,
+                        // stretching portrait screenshots, or upscaling small captures.
+                        let (bw, bh) = bmp.size();
+                        let fw = (bw.max(1) as f32) / 2.0;
+                        let fh = (bh.max(1) as f32) / 2.0;
+                        let max_w = 660.0_f32;
+                        let max_h = 380.0_f32;
+                        let scale = (max_w / fw).min(max_h / fh).min(1.0);
+                        let disp_w = (fw * scale).max(48.0);
+                        let disp_h = (fh * scale).max(32.0);
                         ui.column()
                             .w_fill()
-                            .p(10)
+                            .p(12)
                             .bg_muted()
                             .rounded(10)
                             .items_center()
                             .children(|ui| {
-                                ui.image(bmp).size(max_w, disp_h);
+                                ui.image(bmp).size(disp_w, disp_h);
                             });
                     }
 
@@ -1778,9 +1783,12 @@ impl HelioApp {
             .gap(8)
             .items_center()
             .children(|ui| {
-                ui.text("快捷键 ⌥S 随时框选 · 截图保留不消失")
-                    .text_sm()
-                    .muted();
+                let foot_hint = if !self.status.is_empty() {
+                    self.status.as_str()
+                } else {
+                    "快捷键 ⌥S 随时框选 · 截图保留不消失"
+                };
+                ui.text(foot_hint).text_sm().muted().truncate();
                 ui.spacer();
                 if let Some(png) = self.screenshot_rendered_png.clone() {
                     if ui.button("保存译图到桌面").small().clicked() {
