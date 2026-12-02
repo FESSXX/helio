@@ -388,6 +388,7 @@ struct ScreenshotSession {
     error_msg: Option<String>,
     streaming: bool,
     req_id: u64,
+    last_activity: Option<std::time::Instant>,
     active_task: Option<JoinHandle<()>>,
 }
 
@@ -407,8 +408,28 @@ impl ScreenshotSession {
             error_msg: None,
             streaming: false,
             req_id: 0,
+            last_activity: None,
             active_task: None,
         }
+    }
+
+    fn has_heavy_buffers(&self) -> bool {
+        self.orig_png.is_some()
+            || self.rendered_png.is_some()
+            || self.orig_preview.is_some()
+            || self.rendered_preview.is_some()
+    }
+
+    /// Free large Retina previews & PNG byte buffers to keep long-running RAM minimal.
+    fn clear_image_buffers(&mut self) {
+        self.orig_png = None;
+        self.orig_dims = None;
+        self.orig_preview = None;
+        self.rendered_preview = None;
+        self.rendered_png = None;
+        self.ocr_blocks.clear();
+        self.last_activity = None;
+        macos::trim_idle_memory();
     }
 }
 
@@ -996,6 +1017,7 @@ impl HelioApp {
         self.shot.rendered_preview = None;
         self.shot.rendered_png = None;
         self.shot.ocr_blocks.clear();
+        self.shot.last_activity = Some(std::time::Instant::now());
         let ocr_provider = self.config.ocr_provider;
         self.shot.view = if ocr_provider == OcrProvider::VisionLlm {
             ScreenshotViewMode::TextCompare
@@ -2549,11 +2571,12 @@ impl HelioApp {
                         }
                     };
 
-                    // Compact info bar: exact captured dimensions + OCR block count
+                    // Compact info bar: exact captured dimensions + OCR block count + 1-click free memory
                     if self.shot.orig_dims.is_some()
                         || !self.shot.ocr_blocks.is_empty()
                         || self.shot.streaming
                     {
+                        let mut clear_shot = false;
                         ui.row().w_fill().items_center().gap(8).children(|ui| {
                             if let Some((pw, ph)) = self.shot.orig_dims {
                                 ui.badge(format!("{pw} × {ph} px"));
@@ -2563,7 +2586,31 @@ impl HelioApp {
                             } else if self.shot.streaming {
                                 ui.text("正在定位并翻译图中文字…").text_sm().muted();
                             }
+                            ui.spacer();
+                            if !self.shot.streaming
+                                && ui
+                                    .button("清空截图")
+                                    .icon(IconName::Trash)
+                                    .icon_only()
+                                    .ghost()
+                                    .small()
+                                    .tooltip("清空当前截图并立即释放图片内存")
+                                    .clicked()
+                            {
+                                clear_shot = true;
+                            }
                         });
+                        if clear_shot {
+                            self.shot.req_id += 1;
+                            if let Some(t) = self.shot.active_task.take() {
+                                t.abort();
+                            }
+                            self.shot.clear_image_buffers();
+                            self.shot.result.clear();
+                            self.shot.status.clear();
+                            self.shot.error_msg = None;
+                            return;
+                        }
                     }
 
                     if let Some((bmp, disp_w, disp_h)) = active_bmp {
@@ -4369,6 +4416,7 @@ impl App for HelioApp {
         if self.tray.is_none() {
             self.tray = HelioTray::init(self.bridge.clone());
             selection_badge::init(self.bridge.clone(), self.config.auto_selection_icon);
+            macos::schedule_startup_memory_trim();
         }
         if !self.titlebar_applied {
             let is_compact = self.display_mode == DisplayMode::Compact;
@@ -4399,6 +4447,19 @@ impl App for HelioApp {
             self.floating_applied = true;
         }
         self.drain_events();
+        // Auto-reclaim large screenshot image buffers after 3 min away from Screenshot page
+        if self.shot.has_heavy_buffers() && !self.shot.streaming {
+            let viewing_shot = self.display_mode == DisplayMode::Editorial
+                && self.rail_page == RailPage::Screenshot
+                && macos::is_any_window_visible();
+            if viewing_shot {
+                self.shot.last_activity = Some(std::time::Instant::now());
+            } else if let Some(last) = self.shot.last_activity {
+                if last.elapsed() >= std::time::Duration::from_secs(180) {
+                    self.shot.clear_image_buffers();
+                }
+            }
+        }
         self.sync_compact_bubble_height();
         self.handle_shortcuts(ui);
 

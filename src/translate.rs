@@ -380,7 +380,8 @@ fn make_client() -> Result<Client, String> {
     }
     let client = Client::builder()
         .timeout(Duration::from_secs(90))
-        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_idle_timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(2)
         .tcp_nodelay(true)
         .user_agent("Index-Translate-Client/1.0")
         .build()

@@ -392,6 +392,34 @@ pub fn apply_native_liquid_glass(_enabled: bool, _dark: bool) {
 #[cfg(not(target_os = "macos"))]
 pub fn apply_native_liquid_glass(_enabled: bool, _dark: bool) {}
 
+/// Ask macOS libmalloc to release unused freed magazine pages back to the OS (`madvise(MADV_FREE)`).
+#[cfg(target_os = "macos")]
+pub fn trim_idle_memory() {
+    use std::ffi::c_void;
+    unsafe extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut c_void, goal: usize) -> usize;
+    }
+    unsafe {
+        let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn trim_idle_memory() {}
+
+/// One-shot delayed memory trim after initial icon/UI startup allocations settle.
+pub fn schedule_startup_memory_trim() {
+    static SCHEDULED: AtomicBool = AtomicBool::new(false);
+    if SCHEDULED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(2));
+        trim_idle_memory();
+    });
+}
+
 /// Hide all Helio windows to the background without quitting (keeps menu bar icon & hotkeys alive).
 #[cfg(target_os = "macos")]
 pub fn hide_windows_to_background() {
@@ -412,6 +440,12 @@ pub fn hide_windows_to_background() {
     if !FORCE_DOCK_ICON.load(Ordering::Relaxed) {
         set_dock_icon_visible(false);
     }
+    // Reclaim freed malloc magazine pages right after hiding to keep background footprint minimal.
+    trim_idle_memory();
+    thread::spawn(|| {
+        thread::sleep(Duration::from_millis(350));
+        trim_idle_memory();
+    });
 }
 
 #[cfg(not(target_os = "macos"))]
