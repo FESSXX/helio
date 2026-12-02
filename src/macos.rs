@@ -593,6 +593,89 @@ pub fn snap_floating_near_cursor_async() {
 #[cfg(not(target_os = "macos"))]
 pub fn snap_floating_near_cursor_async() {}
 
+static CAPTURE_HIDDEN_WAS_VISIBLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Temporarily hide Helio's own windows on the main thread before freezing the screen for capture
+/// so Helio never blocks the content underneath the user wants to screenshot.
+#[cfg(target_os = "macos")]
+pub fn hide_windows_for_capture_async() {
+    use std::ffi::c_void;
+
+    unsafe extern "C" {
+        static _dispatch_main_q: c_void;
+        fn dispatch_async_f(
+            queue: *const c_void,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
+    }
+
+    extern "C" fn work(_: *mut c_void) {
+        use objc2::MainThreadMarker;
+        use objc2_app_kit::{NSApplication, NSWindowStyleMask};
+
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        let mut any_visible = false;
+        for win in app.windows().iter() {
+            if !win.styleMask().contains(NSWindowStyleMask::Titled) {
+                continue;
+            }
+            if win.isVisible() {
+                any_visible = true;
+                win.orderOut(None);
+            }
+        }
+        CAPTURE_HIDDEN_WAS_VISIBLE.store(any_visible, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    unsafe {
+        dispatch_async_f(std::ptr::addr_of!(_dispatch_main_q), std::ptr::null_mut(), work);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn hide_windows_for_capture_async() {}
+
+/// Restore Helio's window if it was visible before capture and the user cancelled or only copied the crop.
+#[cfg(target_os = "macos")]
+pub fn restore_windows_after_capture_cancel_async() {
+    if CAPTURE_HIDDEN_WAS_VISIBLE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        show_and_activate_window_async();
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn restore_windows_after_capture_cancel_async() {}
+
+/// Write PNG bytes directly to the system clipboard (for 1-click "复制译图").
+#[cfg(target_os = "macos")]
+pub fn write_clipboard_png(png_bytes: &[u8]) -> Result<(), String> {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG};
+    use objc2_foundation::NSData;
+
+    if png_bytes.is_empty() {
+        return Err("没有可复制的图片内容".to_string());
+    }
+    let pb = NSPasteboard::generalPasteboard();
+    pb.clearContents();
+    let data = NSData::with_bytes(png_bytes);
+    let ok = unsafe { pb.setData_forType(Some(&data), NSPasteboardTypePNG) };
+    if ok {
+        Ok(())
+    } else {
+        Err("写入图片到剪贴板失败".to_string())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn write_clipboard_png(_png_bytes: &[u8]) -> Result<(), String> {
+    Err("当前平台暂不支持直接复制 PNG 到剪贴板".to_string())
+}
+
 /// Smoothly resize Helio to full editorial dimensions without losing position on screen.
 #[cfg(target_os = "macos")]
 pub fn resize_window_to(width: f64, height: f64, floating: bool) {
@@ -1120,30 +1203,83 @@ pub fn speak_offline_with_rate(text: &str, rate_wpm: u32) {
     }
 }
 
-/// Interactive region screenshot using macOS native `screencapture -i -x`, returning PNG bytes.
-pub fn capture_region_png() -> Result<Vec<u8>, String> {
+#[derive(Debug)]
+pub enum CaptureOutcome {
+    Captured(Vec<u8>),
+    CopiedOnly,
+}
+
+/// Interactive region screenshot: auto-hides Helio's own window, launches our Bob/Snipaste-style
+/// native fullscreen overlay (`helio-vision capture`) with dimmed scrim, bright spotlight cutout,
+/// 4x Retina magnifier loupe, live pixel dimensions, 8-handle adjustment, and floating action bar.
+/// Falls back cleanly to macOS `screencapture -i -x` if the overlay helper is unavailable.
+pub fn capture_region_png() -> Result<CaptureOutcome, String> {
+    hide_windows_for_capture_async();
+    // Wait briefly so macOS WindowServer removes Helio's own window before freezing the screen.
+    thread::sleep(Duration::from_millis(140));
+
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let path = std::env::temp_dir().join(format!("helio_shot_{ts}.png"));
 
+    if let Some(helper) = find_vision_helper() {
+        if let Ok(status) = Command::new(&helper).arg("capture").arg(&path).status() {
+            match status.code() {
+                Some(0) if path.exists() => {
+                    let bytes = std::fs::read(&path).map_err(|e| format!("读取截图失败: {e}"))?;
+                    let _ = std::fs::remove_file(&path);
+                    if bytes.is_empty() {
+                        restore_windows_after_capture_cancel_async();
+                        return Err("未捕获到截图内容".to_string());
+                    }
+                    CAPTURE_HIDDEN_WAS_VISIBLE.store(false, std::sync::atomic::Ordering::SeqCst);
+                    return Ok(CaptureOutcome::Captured(bytes));
+                }
+                Some(2) => {
+                    let _ = std::fs::remove_file(&path);
+                    restore_windows_after_capture_cancel_async();
+                    return Ok(CaptureOutcome::CopiedOnly);
+                }
+                Some(1) => {
+                    let _ = std::fs::remove_file(&path);
+                    restore_windows_after_capture_cancel_async();
+                    return Err("已取消截图".to_string());
+                }
+                _ => {
+                    // Code 3 or unexpected failure -> fall back seamlessly to macOS screencapture -i
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+
     let status = Command::new("screencapture")
         .args(["-i", "-x"])
         .arg(&path)
         .status()
-        .map_err(|e| format!("无法启动 macOS screencapture: {e}"))?;
+        .map_err(|e| {
+            restore_windows_after_capture_cancel_async();
+            format!("无法启动 macOS screencapture: {e}")
+        })?;
 
     if !status.success() || !path.exists() {
+        restore_windows_after_capture_cancel_async();
         return Err("已取消截图".to_string());
     }
 
-    let bytes = std::fs::read(&path).map_err(|e| format!("读取截图失败: {e}"))?;
+    let bytes = std::fs::read(&path).map_err(|e| {
+        restore_windows_after_capture_cancel_async();
+        format!("读取截图失败: {e}")
+    })?;
     let _ = std::fs::remove_file(&path);
     if bytes.is_empty() {
+        restore_windows_after_capture_cancel_async();
         return Err("未捕获到截图内容".to_string());
     }
-    Ok(bytes)
+    CAPTURE_HIDDEN_WAS_VISIBLE.store(false, std::sync::atomic::Ordering::SeqCst);
+    Ok(CaptureOutcome::Captured(bytes))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

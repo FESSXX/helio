@@ -360,17 +360,30 @@ fn current_screenshot_capture_gen() -> u64 {
     GLOBAL_SHOT_CAPTURE_GEN.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+fn png_dimensions(png_bytes: &[u8]) -> Option<(u32, u32)> {
+    // Fast O(1) PNG IHDR header read (signature 8B + len 4B + "IHDR" 4B + width 4B + height 4B)
+    if png_bytes.len() < 24 || &png_bytes[0..8] != b"\x89PNG\r\n\x1a\n" || &png_bytes[12..16] != b"IHDR"
+    {
+        return None;
+    }
+    let w = u32::from_be_bytes([png_bytes[16], png_bytes[17], png_bytes[18], png_bytes[19]]);
+    let h = u32::from_be_bytes([png_bytes[20], png_bytes[21], png_bytes[22], png_bytes[23]]);
+    if w > 0 && h > 0 { Some((w, h)) } else { None }
+}
+
 /// Completely isolated Screenshot OCR & In-Place Overlay session state.
 /// Holds its own target language, OCR blocks cache, original/rendered PNGs, text result,
 /// status/error, generation counter, and async task handle — zero state sharing with TextSession.
 struct ScreenshotSession {
     target_lang: LangCode,
     orig_png: Option<Vec<u8>>,
+    orig_dims: Option<(u32, u32)>,
     orig_preview: Option<(Bitmap, f32, f32)>,
     rendered_preview: Option<(Bitmap, f32, f32)>,
     rendered_png: Option<Vec<u8>>,
     ocr_blocks: Vec<macos::OcrBlock>,
     view: ScreenshotViewMode,
+    zoomed: bool,
     result: String,
     status: String,
     error_msg: Option<String>,
@@ -384,11 +397,13 @@ impl ScreenshotSession {
         Self {
             target_lang: LangCode::Zh,
             orig_png: None,
+            orig_dims: None,
             orig_preview: None,
             rendered_preview: None,
             rendered_png: None,
             ocr_blocks: Vec::new(),
             view: ScreenshotViewMode::InPlace,
+            zoomed: false,
             result: String::new(),
             status: String::new(),
             error_msg: None,
@@ -857,12 +872,17 @@ impl HelioApp {
         self.shot.error_msg = None;
         let bridge = self.bridge.clone();
         std::thread::spawn(move || match macos::capture_region_png() {
-            Ok(png_bytes) => {
+            Ok(macos::CaptureOutcome::Captured(png_bytes)) => {
                 macos::show_and_activate_window_async();
                 bridge.push(AsyncEvent::ScreenshotCaptured {
                     capture_gen,
                     png_bytes,
                 });
+            }
+            Ok(macos::CaptureOutcome::CopiedOnly) => {
+                bridge.push(AsyncEvent::ToastMessage(String::from(
+                    "已复制选区原图到剪贴板",
+                )));
             }
             Err(msg) => bridge.push(AsyncEvent::ScreenshotCancelled {
                 capture_gen,
@@ -963,11 +983,13 @@ impl HelioApp {
         self.shot.req_id += 1;
         let req_id = self.shot.req_id;
 
+        self.shot.orig_dims = png_dimensions(&png_bytes);
         self.shot.orig_png = Some(png_bytes.clone());
         self.shot.orig_preview = None;
         self.shot.rendered_preview = None;
         self.shot.rendered_png = None;
         self.shot.ocr_blocks.clear();
+        self.shot.zoomed = false;
         let ocr_provider = self.config.ocr_provider;
         self.shot.view = if ocr_provider == OcrProvider::VisionLlm {
             ScreenshotViewMode::TextCompare
@@ -2470,11 +2492,11 @@ impl HelioApp {
                             if let Some(icon) = &self.app_icon {
                                 ui.image(icon).size(42.0, 42.0);
                             }
-                            ui.text("按 ⌥S 或点击右上角「框选截图」，保留截图并直接把图里的文字原位替换成译文")
+                            ui.text("按 ⌥S 或点击右上角「框选截图」：自动避让窗口 → 全屏高亮遮罩 + 4× 放大镜 + 8 向微调选区")
                                 .text_sm()
                                 .muted();
                             ui.text(format!(
-                                "当前原生引擎：{} → Index-Translate 批量译文 → 自动采样底色原位覆写",
+                                "松手后按回车 / 双击 / 点「✓ 翻译」即刻原位换字（原生引擎：{}）",
                                 ocr::system_ocr_label()
                             ))
                             .text_sm()
@@ -2514,11 +2536,37 @@ impl HelioApp {
                         }
                     };
 
+                    // Compact info bar: exact captured dimensions + OCR block count + zoom toggle
+                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                        if let Some((pw, ph)) = self.shot.orig_dims {
+                            ui.badge(format!("{pw} × {ph} px"));
+                        }
+                        if !self.shot.ocr_blocks.is_empty() {
+                            ui.badge(format!("识别 {} 处文字", self.shot.ocr_blocks.len()));
+                        } else if self.shot.streaming {
+                            ui.text("正在定位并翻译图中文字…").text_sm().muted();
+                        }
+                        ui.spacer();
+                        let zoom_label = if self.shot.zoomed {
+                            "适应窗口"
+                        } else {
+                            "放大细看"
+                        };
+                        if ui.button(zoom_label).ghost().small().clicked() {
+                            self.shot.zoomed = !self.shot.zoomed;
+                        }
+                    });
+
                     if let Some((bmp, disp_w, disp_h)) = active_bmp {
-                        let scale = if *disp_w > avail_img_w && *disp_w > 1.0 {
+                        let fit_scale = if *disp_w > avail_img_w && *disp_w > 1.0 {
                             avail_img_w / *disp_w
                         } else {
                             1.0
+                        };
+                        let scale = if self.shot.zoomed {
+                            (fit_scale * 1.45).min(avail_img_w * 1.45 / (*disp_w).max(1.0))
+                        } else {
+                            fit_scale
                         };
                         ui.column()
                             .w_fill()
@@ -2586,8 +2634,29 @@ impl HelioApp {
                 ui.spacer();
                 if self.shot.rendered_png.is_some() {
                     if ui
-                        .button(if narrow { "保存译图" } else { "保存译图到桌面" })
+                        .button(if narrow { "复制图" } else { "复制译图" })
+                        .icon(IconName::Copy)
+                        .ghost()
                         .small()
+                        .tooltip("将原位换字后的高清译图复制到剪贴板")
+                        .clicked()
+                    {
+                        if let Some(png) = self.shot.rendered_png.as_deref() {
+                            match macos::write_clipboard_png(png) {
+                                Ok(()) => {
+                                    self.pending_toast =
+                                        Some(String::from("已复制译图到剪贴板（可直接粘贴）"));
+                                }
+                                Err(err) => {
+                                    self.pending_toast = Some(err);
+                                }
+                            }
+                        }
+                    }
+                    if ui
+                        .button(if narrow { "保存" } else { "保存译图" })
+                        .small()
+                        .tooltip("将译图保存为 PNG 到桌面")
                         .clicked()
                     {
                         if let Some(png) = self.shot.rendered_png.as_deref() {
@@ -4366,6 +4435,16 @@ mod tests {
         let g2 = next_screenshot_capture_gen();
         assert!(g2 > g1);
         assert_eq!(current_screenshot_capture_gen(), g2);
+
+        // Verify O(1) PNG IHDR dimension parser
+        let mut fake_ihdr = Vec::new();
+        fake_ihdr.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        fake_ihdr.extend_from_slice(&13u32.to_be_bytes());
+        fake_ihdr.extend_from_slice(b"IHDR");
+        fake_ihdr.extend_from_slice(&1440u32.to_be_bytes());
+        fake_ihdr.extend_from_slice(&900u32.to_be_bytes());
+        assert_eq!(png_dimensions(&fake_ihdr), Some((1440, 900)));
+        assert_eq!(png_dimensions(b"not a png"), None);
         assert!(shot.orig_png.is_none());
         assert!(shot.rendered_png.is_none());
         assert!(shot.ocr_blocks.is_empty());

@@ -69,12 +69,17 @@ impl HelioTray {
                     let capture_gen = crate::app::next_screenshot_capture_gen();
                     let b = bridge.clone();
                     thread::spawn(move || match crate::macos::capture_region_png() {
-                        Ok(png_bytes) => {
+                        Ok(crate::macos::CaptureOutcome::Captured(png_bytes)) => {
                             crate::macos::show_and_activate_window_async();
                             b.push(AsyncEvent::ScreenshotCaptured {
                                 capture_gen,
                                 png_bytes,
                             });
+                        }
+                        Ok(crate::macos::CaptureOutcome::CopiedOnly) => {
+                            b.push(AsyncEvent::ToastMessage(String::from(
+                                "已复制选区原图到剪贴板",
+                            )));
                         }
                         Err(msg) => {
                             b.push(AsyncEvent::ScreenshotCancelled {

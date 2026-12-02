@@ -287,12 +287,742 @@ func runRender(imagePath: String, overlaysPath: String, outPath: String) {
     }
 }
 
+// =============================================================================
+// INTERACTIVE FULLSCREEN CAPTURE OVERLAY (Bob / Snipaste-style Retina Selector)
+// Exit codes:
+//   0 = Captured & wrote cropped PNG to outPath
+//   1 = Cancelled by user (Esc / Right-click / Cancel button)
+//   2 = Copied cropped PNG to clipboard only (no OCR)
+//   3 = Screen capture unavailable (caller should fallback to screencapture -i)
+// =============================================================================
+
+enum DragMode {
+    case none
+    case creating(anchor: CGPoint)
+    case moving(offset: CGPoint)
+    case resizing(handle: Int, origRect: CGRect)
+}
+
+final class CaptureWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
+final class CaptureCoordinator {
+    let outPath: String
+    var windows: [CaptureWindow] = []
+    var views: [CaptureOverlayView] = []
+
+    init(outPath: String) {
+        self.outPath = outPath
+    }
+
+    func clearSelectionsExcept(_ active: CaptureOverlayView) {
+        for v in views where v !== active {
+            v.clearSelection()
+        }
+    }
+
+    func finish(exitCode: Int32) {
+        for w in windows {
+            w.orderOut(nil)
+        }
+        exit(exitCode)
+    }
+}
+
+struct ToolbarButtonSpec {
+    let id: String
+    let title: String
+    let rect: CGRect
+    let primary: Bool
+}
+
+final class CaptureOverlayView: NSView {
+    let bgImage: CGImage
+    let bgNSImage: NSImage
+    weak var coordinator: CaptureCoordinator?
+
+    var selection: CGRect? = nil
+    var dragMode: DragMode = .none
+    var mousePt: CGPoint = .zero
+    var mouseInside: Bool = false
+    var hoveredButtonId: String? = nil
+    var toolbarButtons: [ToolbarButtonSpec] = []
+
+    private var trackingAreaRef: NSTrackingArea?
+
+    override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+
+    init(frame: CGRect, bgImage: CGImage, coordinator: CaptureCoordinator) {
+        self.bgImage = bgImage
+        self.bgNSImage = NSImage(cgImage: bgImage, size: frame.size)
+        self.coordinator = coordinator
+        super.init(frame: frame)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let old = trackingAreaRef {
+            removeTrackingArea(old)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    func clearSelection() {
+        selection = nil
+        dragMode = .none
+        hoveredButtonId = nil
+        toolbarButtons = []
+        needsDisplay = true
+    }
+
+    private func scaleFactors() -> (Double, Double) {
+        let sx = Double(bgImage.width) / max(1.0, Double(bounds.width))
+        let sy = Double(bgImage.height) / max(1.0, Double(bounds.height))
+        return (sx, sy)
+    }
+
+    private func clampPoint(_ pt: CGPoint) -> CGPoint {
+        CGPoint(
+            x: min(max(0, pt.x), bounds.width),
+            y: min(max(0, pt.y), bounds.height)
+        )
+    }
+
+    private func handlePoints(for r: CGRect) -> [CGPoint] {
+        [
+            CGPoint(x: r.minX, y: r.minY), // 0: NW
+            CGPoint(x: r.midX, y: r.minY), // 1: N
+            CGPoint(x: r.maxX, y: r.minY), // 2: NE
+            CGPoint(x: r.maxX, y: r.midY), // 3: E
+            CGPoint(x: r.maxX, y: r.maxY), // 4: SE
+            CGPoint(x: r.midX, y: r.maxY), // 5: S
+            CGPoint(x: r.minX, y: r.maxY), // 6: SW
+            CGPoint(x: r.minX, y: r.midY), // 7: W
+        ]
+    }
+
+    private func hitTestHandle(at pt: CGPoint, rect: CGRect) -> Int? {
+        let pts = handlePoints(for: rect)
+        for (idx, h) in pts.enumerated() {
+            if hypot(pt.x - h.x, pt.y - h.y) <= 9.0 {
+                return idx
+            }
+        }
+        return nil
+    }
+
+    private func isActivelyDragging() -> Bool {
+        if case .none = dragMode { return false }
+        return true
+    }
+
+    private func computeToolbarLayout(for sel: CGRect) -> (CGRect, [ToolbarButtonSpec]) {
+        let specs: [(String, String, CGFloat, Bool)] = [
+            ("cancel", "取消", 54, false),
+            ("reselect", "重选", 54, false),
+            ("copy", "复制原图", 78, false),
+            ("confirm", "✓ 翻译", 78, true),
+        ]
+        let padX: CGFloat = 8
+        let gap: CGFloat = 6
+        let btnH: CGFloat = 26
+        let barH: CGFloat = 38
+        let totalBtnsW = specs.reduce(CGFloat(0)) { $0 + $1.2 } + gap * CGFloat(specs.count - 1)
+        let barW = totalBtnsW + padX * 2
+
+        var barX = sel.maxX - barW
+        barX = min(max(10, barX), bounds.width - barW - 10)
+
+        var barY = sel.maxY + 10
+        if barY + barH > bounds.height - 10 {
+            if sel.minY - barH - 10 >= 10 {
+                barY = sel.minY - barH - 10
+            } else {
+                barY = max(10, sel.maxY - barH - 10)
+            }
+        }
+
+        let barRect = CGRect(x: barX, y: barY, width: barW, height: barH)
+        var curX = barX + padX
+        let btnY = barY + (barH - btnH) / 2.0
+        var out: [ToolbarButtonSpec] = []
+        for (id, title, w, primary) in specs {
+            out.append(ToolbarButtonSpec(
+                id: id,
+                title: title,
+                rect: CGRect(x: curX, y: btnY, width: w, height: btnH),
+                primary: primary
+            ))
+            curX += w + gap
+        }
+        return (barRect, out)
+    }
+
+    private func cropSelectionPNG() -> Data? {
+        guard let sel = selection, sel.width >= 4, sel.height >= 4 else { return nil }
+        let (sx, sy) = scaleFactors()
+        let rawRect = CGRect(
+            x: (Double(sel.minX) * sx).rounded(),
+            y: (Double(sel.minY) * sy).rounded(),
+            width: max(1.0, (Double(sel.width) * sx).rounded()),
+            height: max(1.0, (Double(sel.height) * sy).rounded())
+        )
+        let imgBounds = CGRect(x: 0, y: 0, width: bgImage.width, height: bgImage.height)
+        let cropRect = rawRect.intersection(imgBounds)
+        guard !cropRect.isNull, cropRect.width >= 1, cropRect.height >= 1,
+              let cropped = bgImage.cropping(to: cropRect) else {
+            return nil
+        }
+        let rep = NSBitmapImageRep(cgImage: cropped)
+        return rep.representation(using: .png, properties: [:])
+    }
+
+    private func confirmTranslate() {
+        guard let data = cropSelectionPNG(), let coord = coordinator else { return }
+        do {
+            try data.write(to: URL(fileURLWithPath: coord.outPath))
+            coord.finish(exitCode: 0)
+        } catch {
+            fputs("Failed to write captured PNG: \(error)\n", stderr)
+            coord.finish(exitCode: 1)
+        }
+    }
+
+    private func copyOriginalOnly() {
+        guard let data = cropSelectionPNG(), let coord = coordinator else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setData(data, forType: .png)
+        coord.finish(exitCode: 2)
+    }
+
+    // MARK: - Mouse & Keyboard Events
+
+    override func mouseEntered(with event: NSEvent) {
+        mouseInside = true
+        mousePt = clampPoint(convert(event.locationInWindow, from: nil))
+        window?.makeKey()
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        mouseInside = false
+        needsDisplay = true
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        mouseInside = true
+        mousePt = clampPoint(convert(event.locationInWindow, from: nil))
+        hoveredButtonId = nil
+
+        if let sel = selection, !isActivelyDragging() {
+            for btn in toolbarButtons {
+                if btn.rect.contains(mousePt) {
+                    hoveredButtonId = btn.id
+                    NSCursor.pointingHand.set()
+                    needsDisplay = true
+                    return
+                }
+            }
+            if hitTestHandle(at: mousePt, rect: sel) != nil {
+                NSCursor.crosshair.set()
+            } else if sel.contains(mousePt) {
+                NSCursor.openHand.set()
+            } else {
+                NSCursor.crosshair.set()
+            }
+        } else {
+            NSCursor.crosshair.set()
+        }
+        needsDisplay = true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeKeyAndOrderFront(nil)
+        let pt = clampPoint(convert(event.locationInWindow, from: nil))
+        mousePt = pt
+        mouseInside = true
+
+        // 1. Check toolbar button clicks first
+        if selection != nil && !isActivelyDragging() {
+            for btn in toolbarButtons where btn.rect.contains(pt) {
+                switch btn.id {
+                case "confirm": confirmTranslate()
+                case "copy": copyOriginalOnly()
+                case "reselect": clearSelection()
+                case "cancel": coordinator?.finish(exitCode: 1)
+                default: break
+                }
+                return
+            }
+        }
+
+        // 2. Double-click inside existing selection confirms immediately
+        if event.clickCount == 2, let sel = selection, sel.contains(pt) {
+            confirmTranslate()
+            return
+        }
+
+        // 3. Resize handle or move existing selection
+        if let sel = selection {
+            if let handle = hitTestHandle(at: pt, rect: sel) {
+                dragMode = .resizing(handle: handle, origRect: sel)
+                needsDisplay = true
+                return
+            }
+            if sel.contains(pt) {
+                dragMode = .moving(offset: CGPoint(x: pt.x - sel.minX, y: pt.y - sel.minY))
+                NSCursor.closedHand.set()
+                needsDisplay = true
+                return
+            }
+        }
+
+        // 4. Start new selection drag
+        coordinator?.clearSelectionsExcept(self)
+        dragMode = .creating(anchor: pt)
+        selection = CGRect(origin: pt, size: .zero)
+        toolbarButtons = []
+        needsDisplay = true
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let pt = clampPoint(convert(event.locationInWindow, from: nil))
+        mousePt = pt
+        mouseInside = true
+
+        switch dragMode {
+        case .creating(let anchor):
+            let x = min(anchor.x, pt.x)
+            let y = min(anchor.y, pt.y)
+            let w = abs(pt.x - anchor.x)
+            let h = abs(pt.y - anchor.y)
+            selection = CGRect(x: x, y: y, width: w, height: h)
+        case .moving(let offset):
+            if let sel = selection {
+                let nx = min(max(0, pt.x - offset.x), bounds.width - sel.width)
+                let ny = min(max(0, pt.y - offset.y), bounds.height - sel.height)
+                selection = CGRect(x: nx, y: ny, width: sel.width, height: sel.height)
+            }
+        case .resizing(let handle, let orig):
+            var minX = orig.minX
+            var maxX = orig.maxX
+            var minY = orig.minY
+            var maxY = orig.maxY
+            switch handle {
+            case 0: minX = pt.x; minY = pt.y
+            case 1: minY = pt.y
+            case 2: maxX = pt.x; minY = pt.y
+            case 3: maxX = pt.x
+            case 4: maxX = pt.x; maxY = pt.y
+            case 5: maxY = pt.y
+            case 6: minX = pt.x; maxY = pt.y
+            case 7: minX = pt.x
+            default: break
+            }
+            selection = CGRect(
+                x: min(minX, maxX),
+                y: min(minY, maxY),
+                width: abs(maxX - minX),
+                height: abs(maxY - minY)
+            )
+        case .none:
+            break
+        }
+        needsDisplay = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let wasCreating: Bool
+        if case .creating = dragMode { wasCreating = true } else { wasCreating = false }
+        dragMode = .none
+
+        if let sel = selection {
+            if sel.width < 6 || sel.height < 6 {
+                clearSelection()
+                return
+            }
+            if wasCreating {
+                // Keep selection open with floating action bar so user clearly sees & can fine-tune or press Enter / click 翻译
+                let (_, btns) = computeToolbarLayout(for: sel)
+                toolbarButtons = btns
+            } else {
+                let (_, btns) = computeToolbarLayout(for: sel)
+                toolbarButtons = btns
+            }
+        }
+        NSCursor.crosshair.set()
+        needsDisplay = true
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        if selection != nil {
+            clearSelection()
+        } else {
+            coordinator?.finish(exitCode: 1)
+        }
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 { // Escape
+            coordinator?.finish(exitCode: 1)
+            return
+        }
+        if selection != nil {
+            if event.keyCode == 36 || event.keyCode == 76 || event.keyCode == 49 { // Return / Enter / Space
+                confirmTranslate()
+                return
+            }
+            if event.modifierFlags.contains(.command) && event.keyCode == 8 { // Cmd+C
+                copyOriginalOnly()
+                return
+            }
+        }
+    }
+
+    // MARK: - Drawing
+
+    private func drawPill(text: String, at origin: CGPoint, fontSize: CGFloat = 12, bgAlpha: CGFloat = 0.78) {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .medium),
+            .foregroundColor: NSColor.white,
+        ]
+        let sz = (text as NSString).size(withAttributes: attrs)
+        let rect = CGRect(
+            x: origin.x,
+            y: origin.y,
+            width: ceil(sz.width) + 16,
+            height: ceil(sz.height) + 8
+        )
+        let path = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
+        NSColor(calibratedWhite: 0.08, alpha: bgAlpha).setFill()
+        path.fill()
+        NSColor(calibratedWhite: 1.0, alpha: 0.16).setStroke()
+        path.lineWidth = 1.0
+        path.stroke()
+        (text as NSString).draw(
+            at: CGPoint(x: rect.minX + 8, y: rect.minY + 4),
+            withAttributes: attrs
+        )
+    }
+
+    private func drawMagnifier(around pt: CGPoint) {
+        let loupeW: CGFloat = 136
+        let loupeImgH: CGFloat = 112
+        let loupeFootH: CGFloat = 38
+        let loupeH = loupeImgH + loupeFootH
+        let margin: CGFloat = 20
+
+        var lx = pt.x + margin
+        var ly = pt.y + margin
+        if lx + loupeW > bounds.width - 10 {
+            lx = pt.x - loupeW - margin
+        }
+        if ly + loupeH > bounds.height - 10 {
+            ly = pt.y - loupeH - margin
+        }
+        lx = min(max(10, lx), bounds.width - loupeW - 10)
+        ly = min(max(10, ly), bounds.height - loupeH - 10)
+
+        let cardRect = CGRect(x: lx, y: ly, width: loupeW, height: loupeH)
+        let cardPath = NSBezierPath(roundedRect: cardRect, xRadius: 10, yRadius: 10)
+
+        NSGraphicsContext.saveGraphicsState()
+        cardPath.addClip()
+
+        // Background fill
+        NSColor(calibratedWhite: 0.08, alpha: 0.94).setFill()
+        cardRect.fill()
+
+        // 4x Retina pixel crop around cursor
+        let (sx, sy) = scaleFactors()
+        let zoom: Double = 4.0
+        let sampleW = Double(loupeW) * sx / zoom
+        let sampleH = Double(loupeImgH) * sy / zoom
+        let cx = Double(pt.x) * sx
+        let cy = Double(pt.y) * sy
+        let srcRect = CGRect(
+            x: max(0, min(Double(bgImage.width) - sampleW, cx - sampleW / 2.0)),
+            y: max(0, min(Double(bgImage.height) - sampleH, cy - sampleH / 2.0)),
+            width: min(Double(bgImage.width), sampleW),
+            height: min(Double(bgImage.height), sampleH)
+        )
+        let previewRect = CGRect(x: lx, y: ly, width: loupeW, height: loupeImgH)
+        if let cropped = bgImage.cropping(to: srcRect) {
+            NSGraphicsContext.current?.imageInterpolation = .none
+            NSImage(cgImage: cropped, size: previewRect.size).draw(in: previewRect)
+            NSGraphicsContext.current?.imageInterpolation = .default
+        }
+
+        // Crisp sky-blue crosshair at loupe center
+        let midX = previewRect.midX
+        let midY = previewRect.midY
+        NSColor(srgbRed: 56/255, green: 146/255, blue: 240/255, alpha: 0.92).setStroke()
+        let ch = NSBezierPath()
+        ch.lineWidth = 1.2
+        ch.move(to: CGPoint(x: previewRect.minX, y: midY))
+        ch.line(to: CGPoint(x: previewRect.maxX, y: midY))
+        ch.move(to: CGPoint(x: midX, y: previewRect.minY))
+        ch.line(to: CGPoint(x: midX, y: previewRect.maxY))
+        ch.stroke()
+
+        // Footer bar with pixel coords / selection size
+        let footRect = CGRect(x: lx, y: ly + loupeImgH, width: loupeW, height: loupeFootH)
+        NSColor(calibratedWhite: 0.10, alpha: 0.96).setFill()
+        footRect.fill()
+
+        let line1: String
+        if let sel = selection, sel.width >= 2, sel.height >= 2 {
+            let pw = Int((Double(sel.width) * sx).rounded())
+            let ph = Int((Double(sel.height) * sy).rounded())
+            line1 = "\(pw) × \(ph) px"
+        } else {
+            line1 = "X \(Int(cx.rounded()))  Y \(Int(cy.rounded()))"
+        }
+        let attrs1: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold),
+            .foregroundColor: NSColor.white,
+        ]
+        (line1 as NSString).draw(at: CGPoint(x: lx + 9, y: footRect.minY + 4), withAttributes: attrs1)
+
+        let attrs2: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 10, weight: .regular),
+            .foregroundColor: NSColor(calibratedWhite: 0.78, alpha: 1.0),
+        ]
+        let tip = selection == nil ? "拖拽框选 · Esc 取消" : "松手可微调 · ↩ 翻译"
+        (tip as NSString).draw(at: CGPoint(x: lx + 9, y: footRect.minY + 20), withAttributes: attrs2)
+
+        NSGraphicsContext.restoreGraphicsState()
+
+        // Crisp outer rim
+        NSColor(calibratedWhite: 1.0, alpha: 0.35).setStroke()
+        cardPath.lineWidth = 1.2
+        cardPath.stroke()
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        // 1. Draw full frozen Retina screenshot
+        bgNSImage.draw(in: bounds)
+
+        let skyBlue = NSColor(srgbRed: 56/255, green: 146/255, blue: 240/255, alpha: 1.0)
+
+        if let sel = selection, sel.width >= 1, sel.height >= 1 {
+            // 2. Dim ONLY outside the selection rect (4 exact strips -> 100% bright spotlight inside!)
+            NSColor(calibratedWhite: 0.0, alpha: 0.44).setFill()
+            CGRect(x: 0, y: 0, width: bounds.width, height: sel.minY).fill()
+            CGRect(x: 0, y: sel.maxY, width: bounds.width, height: max(0, bounds.height - sel.maxY)).fill()
+            CGRect(x: 0, y: sel.minY, width: sel.minX, height: sel.height).fill()
+            CGRect(x: sel.maxX, y: sel.minY, width: max(0, bounds.width - sel.maxX), height: sel.height).fill()
+
+            // 3. Crisp 2pt Sky-Blue border + subtle inner hairline
+            let border = NSBezierPath(rect: sel.insetBy(dx: -1.0, dy: -1.0))
+            skyBlue.setStroke()
+            border.lineWidth = 2.0
+            border.stroke()
+
+            let inner = NSBezierPath(rect: sel.insetBy(dx: 0.5, dy: 0.5))
+            NSColor(calibratedWhite: 1.0, alpha: 0.5).setStroke()
+            inner.lineWidth = 0.8
+            inner.stroke()
+
+            // 4. 8 resize handles (white circle + sky-blue stroke)
+            if sel.width >= 16 && sel.height >= 16 {
+                for h in handlePoints(for: sel) {
+                    let dot = NSBezierPath(ovalIn: CGRect(x: h.x - 4.5, y: h.y - 4.5, width: 9, height: 9))
+                    NSColor.white.setFill()
+                    dot.fill()
+                    skyBlue.setStroke()
+                    dot.lineWidth = 1.8
+                    dot.stroke()
+                }
+            }
+
+            // 5. Floating pixel dimension pill above top-left of selection
+            let (sx, sy) = scaleFactors()
+            let pw = Int((Double(sel.width) * sx).rounded())
+            let ph = Int((Double(sel.height) * sy).rounded())
+            let dimText = "\(pw) × \(ph) px"
+            let pillY = sel.minY >= 34 ? (sel.minY - 30) : (sel.minY + 8)
+            let pillX = min(max(8, sel.minX), bounds.width - 140)
+            drawPill(text: dimText, at: CGPoint(x: pillX, y: pillY))
+
+            // 6. Floating action toolbar when drag finished
+            if !isActivelyDragging() && sel.width >= 6 && sel.height >= 6 {
+                let (barRect, btns) = computeToolbarLayout(for: sel)
+                toolbarButtons = btns
+                let barPath = NSBezierPath(roundedRect: barRect, xRadius: 10, yRadius: 10)
+                NSColor(calibratedWhite: 0.10, alpha: 0.88).setFill()
+                barPath.fill()
+                NSColor(calibratedWhite: 1.0, alpha: 0.18).setStroke()
+                barPath.lineWidth = 1.0
+                barPath.stroke()
+
+                for btn in btns {
+                    let isHov = hoveredButtonId == btn.id
+                    let bp = NSBezierPath(roundedRect: btn.rect, xRadius: 7, yRadius: 7)
+                    if btn.primary {
+                        let fill = isHov
+                            ? NSColor(srgbRed: 72/255, green: 158/255, blue: 248/255, alpha: 1.0)
+                            : skyBlue
+                        fill.setFill()
+                        bp.fill()
+                    } else if isHov {
+                        NSColor(calibratedWhite: 1.0, alpha: 0.18).setFill()
+                        bp.fill()
+                    }
+                    let attrs: [NSAttributedString.Key: Any] = [
+                        .font: NSFont.systemFont(ofSize: 12, weight: btn.primary ? .semibold : .medium),
+                        .foregroundColor: NSColor.white,
+                    ]
+                    let tsz = (btn.title as NSString).size(withAttributes: attrs)
+                    (btn.title as NSString).draw(
+                        at: CGPoint(
+                            x: btn.rect.minX + (btn.rect.width - tsz.width) / 2.0,
+                            y: btn.rect.minY + (btn.rect.height - tsz.height) / 2.0 - 0.5
+                        ),
+                        withAttributes: attrs
+                    )
+                }
+            }
+
+            // 7. Show 4x magnifier while actively dragging/resizing
+            if isActivelyDragging() && mouseInside {
+                drawMagnifier(around: mousePt)
+            }
+        } else {
+            // Waiting for drag: gentle scrim + full-screen alignment crosshair + top hint pill + magnifier
+            NSColor(calibratedWhite: 0.0, alpha: 0.34).setFill()
+            bounds.fill()
+
+            if mouseInside {
+                NSColor(srgbRed: 56/255, green: 146/255, blue: 240/255, alpha: 0.60).setStroke()
+                let guide = NSBezierPath()
+                guide.lineWidth = 1.0
+                guide.setLineDash([4.0, 3.0], count: 2, phase: 0)
+                guide.move(to: CGPoint(x: 0, y: mousePt.y))
+                guide.line(to: CGPoint(x: bounds.width, y: mousePt.y))
+                guide.move(to: CGPoint(x: mousePt.x, y: 0))
+                guide.line(to: CGPoint(x: mousePt.x, y: bounds.height))
+                guide.stroke()
+
+                drawMagnifier(around: mousePt)
+            }
+
+            // Top-center compact banner
+            let banner = "拖拽框选要翻译的区域 · 松手可微调大小 · 回车 / 双击翻译 · Esc / 右键取消"
+            let bAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
+                .foregroundColor: NSColor.white,
+            ]
+            let bsz = (banner as NSString).size(withAttributes: bAttrs)
+            let bx = max(12, (bounds.width - (bsz.width + 24)) / 2.0)
+            drawPill(text: banner, at: CGPoint(x: bx, y: 36), fontSize: 12.5, bgAlpha: 0.80)
+        }
+    }
+}
+
+func runInteractiveCapture(outPath: String) {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+
+    let screens = NSScreen.screens
+    guard !screens.isEmpty else {
+        exit(3)
+    }
+
+    // Synchronized multi-display lossless Retina snapshot via macOS screencapture
+    let ts = UInt64(Date().timeIntervalSince1970 * 1000)
+    let tmpDir = FileManager.default.temporaryDirectory
+    var tmpPaths: [String] = []
+    for i in 0..<screens.count {
+        tmpPaths.append(tmpDir.appendingPathComponent("helio_frozen_\(ts)_\(i).png").path)
+    }
+
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+    proc.arguments = ["-x", "-t", "png"] + tmpPaths
+    do {
+        try proc.run()
+        proc.waitUntilExit()
+    } catch {
+        exit(3)
+    }
+
+    var images: [CGImage] = []
+    for p in tmpPaths {
+        defer { try? FileManager.default.removeItem(atPath: p) }
+        if let img = loadCGImage(path: p) {
+            images.append(img)
+        }
+    }
+    guard images.count == screens.count else {
+        exit(3)
+    }
+
+    let coord = CaptureCoordinator(outPath: outPath)
+    let cursorLoc = NSEvent.mouseLocation
+    var keyWin: CaptureWindow? = nil
+
+    for (idx, screen) in screens.enumerated() {
+        let win = CaptureWindow(
+            contentRect: screen.frame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        win.level = .screenSaver
+        win.isOpaque = true
+        win.hasShadow = false
+        win.backgroundColor = .black
+        win.ignoresMouseEvents = false
+        win.acceptsMouseMovedEvents = true
+        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        win.setFrame(screen.frame, display: true)
+
+        let view = CaptureOverlayView(
+            frame: CGRect(origin: .zero, size: screen.frame.size),
+            bgImage: images[idx],
+            coordinator: coord
+        )
+        if screen.frame.contains(cursorLoc) {
+            view.mouseInside = true
+            let localX = cursorLoc.x - screen.frame.minX
+            let localY = screen.frame.maxY - cursorLoc.y
+            view.mousePt = CGPoint(x: localX, y: localY)
+            keyWin = win
+        }
+        win.contentView = view
+        coord.windows.append(win)
+        coord.views.append(view)
+        win.orderFrontRegardless()
+    }
+
+    app.activate(ignoringOtherApps: true)
+    (keyWin ?? coord.windows.first)?.makeKeyAndOrderFront(nil)
+    NSCursor.crosshair.set()
+    app.run()
+}
+
 let args = CommandLine.arguments
 if args.count >= 3 && args[1] == "ocr" {
     runOCR(imagePath: args[2])
 } else if args.count >= 5 && args[1] == "render" {
     runRender(imagePath: args[2], overlaysPath: args[3], outPath: args[4])
+} else if args.count >= 3 && args[1] == "capture" {
+    runInteractiveCapture(outPath: args[2])
 } else {
-    fputs("Usage:\n  helio-vision ocr <image.png>\n  helio-vision render <image.png> <overlays.json> <out.png>\n", stderr)
+    fputs("Usage:\n  helio-vision ocr <image.png>\n  helio-vision render <image.png> <overlays.json> <out.png>\n  helio-vision capture <out.png>\n", stderr)
     exit(2)
 }
