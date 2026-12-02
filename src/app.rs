@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 
-use crate::config::{AppConfig, OcrProvider, TtsProvider};
+use crate::config::{AppConfig, OcrProvider, TranslateProvider, TtsProvider};
 use crate::history::HistoryStore;
 use crate::macos;
 use crate::ocr;
@@ -16,9 +16,10 @@ use crate::selection_badge;
 use crate::theme::{Density, PaletteId, build_themes, glass_tokens, pos_badge_colors};
 use crate::translate::{
     ClauseItem, DEFAULT_API_BASE, DictCard, GlossAnalysis, GlossItem, LangCode, ModelChoice,
-    TranslateRequest, detect_language, fetch_dict_card, fetch_word_gloss, is_single_word,
-    smart_target_for, stream_translate, stream_translate_image, test_api_connection,
-    translate_ocr_blocks,
+    TranslateRequest, ZHIPU_API_BASE, ZHIPU_API_KEYS_URL, ZHIPU_DEFAULT_TEXT_MODEL,
+    ZHIPU_DEFAULT_VISION_MODEL, ZHIPU_FREE_MODELS, detect_language, fetch_dict_card,
+    fetch_word_gloss, is_single_word, smart_target_for, stream_translate, stream_translate_image,
+    test_api_connection, translate_ocr_blocks,
 };
 use crate::tray::HelioTray;
 use crate::tts;
@@ -661,6 +662,48 @@ impl HelioApp {
         }
     }
 
+    /// Resolve active translation engine `(api_base, api_key, text_model_override, default_vision_model)`
+    /// based on `self.config.translate_provider`.
+    fn active_engine(&self) -> (String, String, String, String) {
+        match self.config.translate_provider {
+            TranslateProvider::BilibiliIndex => {
+                let base = if self.api_base.trim().is_empty() {
+                    DEFAULT_API_BASE.to_string()
+                } else {
+                    self.api_base.trim().to_string()
+                };
+                (
+                    base,
+                    self.api_key.trim().to_string(),
+                    String::new(),
+                    String::from("Index-Translate-35B-A3B"),
+                )
+            }
+            TranslateProvider::ZhipuFree => {
+                let model = if self.config.zhipu_model.trim().is_empty() {
+                    ZHIPU_DEFAULT_TEXT_MODEL.to_string()
+                } else {
+                    self.config.zhipu_model.trim().to_string()
+                };
+                (
+                    ZHIPU_API_BASE.to_string(),
+                    self.config.zhipu_api_key.trim().to_string(),
+                    model,
+                    ZHIPU_DEFAULT_VISION_MODEL.to_string(),
+                )
+            }
+            TranslateProvider::CustomOpenAi => {
+                let model = self.config.custom_model.trim().to_string();
+                (
+                    self.api_base.trim().to_string(),
+                    self.api_key.trim().to_string(),
+                    model.clone(),
+                    model,
+                )
+            }
+        }
+    }
+
     fn start_translation(&mut self) {
         let text = self.source.trim().to_string();
         if text.is_empty() {
@@ -692,6 +735,8 @@ impl HelioApp {
         self.gloss_loading = false;
         self.gloss_error = None;
 
+        let (api_base, api_key, model_override, _) = self.active_engine();
+
         // Single-word automatic Dictionary Card
         if self.auto_dict_card && is_single_word(&text) {
             self.streaming = false;
@@ -699,14 +744,14 @@ impl HelioApp {
             self.gloss_open = false;
             self.status = String::from("词典查询…");
 
-            let api_base = self.api_base.clone();
-            let api_key = self.api_key.clone();
             let target_lang = self.target_lang;
             let target_label = target_lang.short_label().to_string();
             let bridge = self.bridge.clone();
 
             self.active_task = Some(self.rt.spawn(async move {
-                match fetch_dict_card(&api_base, &api_key, &text, target_lang).await {
+                match fetch_dict_card(&api_base, &api_key, &model_override, &text, target_lang)
+                    .await
+                {
                     Ok(card) => bridge.push(AsyncEvent::DictLoaded {
                         req_id,
                         target_label,
@@ -724,17 +769,24 @@ impl HelioApp {
         let merged_glossary = self.config.merged_glossary(&self.glossary);
         let has_custom_constraints =
             !self.glossary.trim().is_empty() || !instruction.is_empty();
-        let chosen_model = self.model.resolve(&text, has_custom_constraints, false);
+        let chosen_model = if !model_override.is_empty() {
+            model_override.clone()
+        } else {
+            self.model
+                .resolve(&text, has_custom_constraints, false)
+                .to_string()
+        };
         let short_model = chosen_model
             .strip_prefix("Index-Translate-")
-            .unwrap_or(chosen_model);
+            .unwrap_or(&chosen_model);
         self.status = format!("{short_model} · 翻译中");
 
         let source_snapshot = text.clone();
         let target_label = self.target_lang.short_label().to_string();
         let req = TranslateRequest {
-            api_base: self.api_base.clone(),
-            api_key: self.api_key.clone(),
+            api_base,
+            api_key,
+            model_override,
             text: text.clone(),
             source_lang: self.source_lang,
             target_lang: self.target_lang,
@@ -786,13 +838,12 @@ impl HelioApp {
         self.gloss_source_snapshot = text.clone();
 
         let req_id = self.req_id;
-        let api_base = self.api_base.clone();
-        let api_key = self.api_key.clone();
+        let (api_base, api_key, model_override, _) = self.active_engine();
         let target_lang = self.target_lang;
         let bridge = self.bridge.clone();
 
         self.active_gloss_task = Some(self.rt.spawn(async move {
-            match fetch_word_gloss(&api_base, &api_key, &text, target_lang).await {
+            match fetch_word_gloss(&api_base, &api_key, &model_override, &text, target_lang).await {
                 Ok(analysis) => bridge.push(AsyncEvent::GlossLoaded { req_id, analysis }),
                 Err(message) => bridge.push(AsyncEvent::GlossError { req_id, message }),
             }
@@ -841,14 +892,15 @@ impl HelioApp {
             self.shot.status = String::from("复用已识别文字，正在重新翻译与渲染…");
 
             let blocks = self.shot.ocr_blocks.clone();
-            let api_base = self.api_base.clone();
-            let api_key = self.api_key.clone();
+            let (api_base, api_key, model_override, _) = self.active_engine();
             let target_lang = self.shot.target_lang;
             let bridge = self.bridge.clone();
 
             self.shot.active_task = Some(self.rt.spawn(async move {
                 let texts: Vec<String> = blocks.iter().map(|b| b.text.clone()).collect();
-                match translate_ocr_blocks(&api_base, &api_key, &texts, target_lang).await {
+                match translate_ocr_blocks(&api_base, &api_key, &model_override, &texts, target_lang)
+                    .await
+                {
                     Ok(translated_list) => {
                         let render_blocks: Vec<macos::RenderBlock> = blocks
                             .iter()
@@ -932,8 +984,7 @@ impl HelioApp {
             OcrProvider::VisionLlm => String::from("多模态视觉大模型识别翻译中…"),
         };
 
-        let api_base = self.api_base.clone();
-        let api_key = self.api_key.clone();
+        let (api_base, api_key, model_override, default_vision_model) = self.active_engine();
         let ocr_api_base = if !self.config.ocr_api_base.trim().is_empty() {
             self.config.ocr_api_base.trim().to_string()
         } else {
@@ -944,7 +995,11 @@ impl HelioApp {
         } else {
             api_key.clone()
         };
-        let ocr_model = self.config.ocr_model.trim().to_string();
+        let ocr_model = if !self.config.ocr_model.trim().is_empty() {
+            self.config.ocr_model.trim().to_string()
+        } else {
+            default_vision_model
+        };
         let target_lang = self.shot.target_lang;
         let bridge = self.bridge.clone();
 
@@ -980,7 +1035,15 @@ impl HelioApp {
                         });
                         let texts: Vec<String> = blocks.iter().map(|b| b.text.clone()).collect();
                         let t_batch = std::time::Instant::now();
-                        match translate_ocr_blocks(&api_base, &api_key, &texts, target_lang).await {
+                        match translate_ocr_blocks(
+                            &api_base,
+                            &api_key,
+                            &model_override,
+                            &texts,
+                            target_lang,
+                        )
+                        .await
+                        {
                             Ok(translated_list) => {
                                 let batch_ms = t_batch.elapsed().as_millis();
                                 let render_blocks: Vec<macos::RenderBlock> = blocks
@@ -1054,6 +1117,7 @@ impl HelioApp {
                         let req = TranslateRequest {
                             api_base: api_base.clone(),
                             api_key: api_key.clone(),
+                            model_override: model_override.clone(),
                             text: plain,
                             source_lang: LangCode::Auto,
                             target_lang,
@@ -3290,7 +3354,7 @@ impl HelioApp {
                                         .text_input(&mut self.config.ocr_model)
                                         .w_fill()
                                         .small()
-                                        .placeholder("留空默认 Index-Translate-35B-A3B，可填 gpt-4o-mini / Qwen2.5-VL")
+                                        .placeholder("留空自动跟随翻译引擎（B 站 35B / 智谱 glm-4.6v-flash），可填 gpt-4o-mini / Qwen2.5-VL")
                                         .changed()
                                     {
                                         config_dirty = true;
@@ -3439,46 +3503,184 @@ impl HelioApp {
                         .bg_muted()
                         .rounded(10)
                         .children(|ui| {
-                            ui.heading("翻译引擎 (OpenAI 兼容)");
+                            ui.heading("翻译引擎（B 站免费 / 智谱免费 / OpenAI 兼容）");
                             ui.row().w_fill().gap(12).items_center().children(|ui| {
                                 ui.row().w(108).children(|ui| {
-                                    ui.text("模型策略").text_sm();
+                                    ui.text("服务商").text_sm();
                                 });
-                                if ui.select(&mut self.model, &ModelChoice::ALL).changed() {
+                                if ui
+                                    .select(
+                                        &mut self.config.translate_provider,
+                                        &TranslateProvider::ALL,
+                                    )
+                                    .changed()
+                                {
                                     config_dirty = true;
                                 }
                             });
-                            ui.text("API 地址（默认直连免费免 Key 的 B 站 Index-Translate 公开端点）")
-                                .text_sm()
-                                .muted();
-                            let base_resp = ui
-                                .text_input(&mut self.api_base)
-                                .w_fill()
-                                .placeholder(DEFAULT_API_BASE)
-                                .response();
-                            if base_resp.changed() {
-                                self.api_dirty = true;
+
+                            match self.config.translate_provider {
+                                TranslateProvider::BilibiliIndex => {
+                                    ui.row().w_fill().gap(12).items_center().children(|ui| {
+                                        ui.row().w(108).children(|ui| {
+                                            ui.text("模型策略").text_sm();
+                                        });
+                                        if ui.select(&mut self.model, &ModelChoice::ALL).changed() {
+                                            config_dirty = true;
+                                        }
+                                    });
+                                    ui.text("API 地址（默认直连免费免 Key 的 B 站 Index-Translate 公开端点）")
+                                        .text_sm()
+                                        .muted();
+                                    let base_resp = ui
+                                        .text_input(&mut self.api_base)
+                                        .w_fill()
+                                        .placeholder(DEFAULT_API_BASE)
+                                        .response();
+                                    if base_resp.changed() {
+                                        self.api_dirty = true;
+                                    }
+                                    if base_resp.submitted() {
+                                        config_dirty = true;
+                                        self.api_dirty = false;
+                                    }
+                                    ui.text("API Key（B 站公开端点留空即可）")
+                                        .text_sm()
+                                        .muted();
+                                    let key_resp = ui
+                                        .text_input(&mut self.api_key)
+                                        .w_fill()
+                                        .password()
+                                        .placeholder("可选")
+                                        .response();
+                                    if key_resp.changed() {
+                                        self.api_dirty = true;
+                                    }
+                                    if key_resp.submitted() {
+                                        config_dirty = true;
+                                        self.api_dirty = false;
+                                    }
+                                }
+                                TranslateProvider::ZhipuFree => {
+                                    ui.text(format!(
+                                        "端点：{ZHIPU_API_BASE} · 长期免费（自动关闭思考模式提速，截图视觉兜底默认 {ZHIPU_DEFAULT_VISION_MODEL}）"
+                                    ))
+                                    .text_sm()
+                                    .muted();
+                                    ui.row().w_fill().gap(12).items_center().children(|ui| {
+                                        ui.row().w(108).children(|ui| {
+                                            ui.text("智谱免费模型").text_sm();
+                                        });
+                                        let m_resp = ui
+                                            .text_input(&mut self.config.zhipu_model)
+                                            .w_fill()
+                                            .small()
+                                            .placeholder(ZHIPU_DEFAULT_TEXT_MODEL)
+                                            .response();
+                                        if m_resp.changed() {
+                                            self.api_dirty = true;
+                                        }
+                                        if m_resp.submitted() {
+                                            config_dirty = true;
+                                            self.api_dirty = false;
+                                        }
+                                    });
+                                    ui.flow().gap(6).children(|ui| {
+                                        for m in ZHIPU_FREE_MODELS {
+                                            let active = self.config.zhipu_model.trim() == m;
+                                            let label = if m == ZHIPU_DEFAULT_TEXT_MODEL {
+                                                format!("{m}（推荐）")
+                                            } else {
+                                                m.to_string()
+                                            };
+                                            let btn = if active {
+                                                ui.button(label).primary().small()
+                                            } else {
+                                                ui.button(label).small()
+                                            };
+                                            if btn.clicked() {
+                                                self.config.zhipu_model = m.to_string();
+                                                config_dirty = true;
+                                            }
+                                        }
+                                    });
+                                    ui.row().w_fill().gap(12).items_center().children(|ui| {
+                                        ui.row().w(108).children(|ui| {
+                                            ui.text("智谱 API Key").text_sm();
+                                        });
+                                        let zkey_resp = ui
+                                            .text_input(&mut self.config.zhipu_api_key)
+                                            .w_fill()
+                                            .small()
+                                            .password()
+                                            .placeholder("粘贴你的智谱开放平台 API Key（切回 B 站也会保留）")
+                                            .response();
+                                        if zkey_resp.changed() {
+                                            self.api_dirty = true;
+                                        }
+                                        if zkey_resp.submitted() {
+                                            config_dirty = true;
+                                            self.api_dirty = false;
+                                        }
+                                    });
+                                }
+                                TranslateProvider::CustomOpenAi => {
+                                    ui.text("API Base URL（兼容 OpenAI / DeepSeek / 通义 / Ollama 等 /v1 端点）")
+                                        .text_sm()
+                                        .muted();
+                                    let base_resp = ui
+                                        .text_input(&mut self.api_base)
+                                        .w_fill()
+                                        .small()
+                                        .placeholder("https://api.openai.com/v1")
+                                        .response();
+                                    if base_resp.changed() {
+                                        self.api_dirty = true;
+                                    }
+                                    if base_resp.submitted() {
+                                        config_dirty = true;
+                                        self.api_dirty = false;
+                                    }
+                                    ui.row().w_fill().gap(12).items_center().children(|ui| {
+                                        ui.row().w(108).children(|ui| {
+                                            ui.text("模型名称").text_sm();
+                                        });
+                                        let m_resp = ui
+                                            .text_input(&mut self.config.custom_model)
+                                            .w_fill()
+                                            .small()
+                                            .placeholder("如 gpt-4o-mini / deepseek-chat / qwen-mt-turbo")
+                                            .response();
+                                        if m_resp.changed() {
+                                            self.api_dirty = true;
+                                        }
+                                        if m_resp.submitted() {
+                                            config_dirty = true;
+                                            self.api_dirty = false;
+                                        }
+                                    });
+                                    ui.row().w_fill().gap(12).items_center().children(|ui| {
+                                        ui.row().w(108).children(|ui| {
+                                            ui.text("API Key").text_sm();
+                                        });
+                                        let key_resp = ui
+                                            .text_input(&mut self.api_key)
+                                            .w_fill()
+                                            .small()
+                                            .password()
+                                            .placeholder("填写该服务商的 API Key")
+                                            .response();
+                                        if key_resp.changed() {
+                                            self.api_dirty = true;
+                                        }
+                                        if key_resp.submitted() {
+                                            config_dirty = true;
+                                            self.api_dirty = false;
+                                        }
+                                    });
+                                }
                             }
-                            if base_resp.submitted() {
-                                config_dirty = true;
-                                self.api_dirty = false;
-                            }
-                            ui.text("API Key（B 站公开端点留空即可；自建或第三方可填写）")
-                                .text_sm()
-                                .muted();
-                            let key_resp = ui
-                                .text_input(&mut self.api_key)
-                                .w_fill()
-                                .password()
-                                .placeholder("可选")
-                                .response();
-                            if key_resp.changed() {
-                                self.api_dirty = true;
-                            }
-                            if key_resp.submitted() {
-                                config_dirty = true;
-                                self.api_dirty = false;
-                            }
+
                             ui.row().pt(4).gap(8).items_center().children(|ui| {
                                 let save_btn = if self.api_dirty {
                                     ui.button("保存引擎配置").primary().small()
@@ -3497,15 +3699,21 @@ impl HelioApp {
                                     .clicked()
                                 {
                                     self.api_testing = true;
-                                    let base = self.api_base.clone();
-                                    let key = self.api_key.clone();
+                                    let (base, key, model_override, _) = self.active_engine();
                                     let bridge = self.bridge.clone();
                                     self.rt.spawn(async move {
-                                        let res = test_api_connection(&base, &key).await;
+                                        let res =
+                                            test_api_connection(&base, &key, &model_override).await;
                                         bridge.push(AsyncEvent::ApiTestFinished(res));
                                     });
                                 }
-                                if ui.button("恢复 B 站免费端点").ghost().small().clicked() {
+                                if self.config.translate_provider == TranslateProvider::ZhipuFree {
+                                    if ui.button("免费获取智谱 Key").ghost().small().clicked() {
+                                        macos::open_url(ZHIPU_API_KEYS_URL);
+                                    }
+                                } else if ui.button("恢复 B 站免费端点").ghost().small().clicked() {
+                                    self.config.translate_provider =
+                                        TranslateProvider::BilibiliIndex;
                                     self.api_base = DEFAULT_API_BASE.to_string();
                                     self.api_key.clear();
                                     self.api_dirty = false;

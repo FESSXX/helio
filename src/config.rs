@@ -4,7 +4,34 @@ use std::path::PathBuf;
 
 use crate::app::{DisplayMode, TranslateStyle};
 use crate::theme::{Density, PaletteId};
-use crate::translate::{DEFAULT_API_BASE, ModelChoice};
+use crate::translate::{
+    DEFAULT_API_BASE, ModelChoice, ZHIPU_DEFAULT_TEXT_MODEL,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TranslateProvider {
+    #[default]
+    BilibiliIndex,
+    ZhipuFree,
+    CustomOpenAi,
+}
+
+impl TranslateProvider {
+    pub const ALL: [(TranslateProvider, &'static str); 3] = [
+        (
+            TranslateProvider::BilibiliIndex,
+            "B 站 Index-Translate（免费免 Key 直连）",
+        ),
+        (
+            TranslateProvider::ZhipuFree,
+            "智谱 BigModel 免费 Flash（需免费 API Key）",
+        ),
+        (
+            TranslateProvider::CustomOpenAi,
+            "自定义 OpenAI 兼容接口",
+        ),
+    ];
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TtsProvider {
@@ -65,8 +92,12 @@ pub struct AppConfig {
     pub hide_on_close: bool,
     pub show_in_dock: bool,
     pub always_on_top: bool,
+    pub translate_provider: TranslateProvider,
     pub api_base: String,
     pub api_key: String,
+    pub zhipu_api_key: String,
+    pub zhipu_model: String,
+    pub custom_model: String,
     pub preset_rust_dev: bool,
     pub preset_ai_paper: bool,
     pub preset_jp_acg: bool,
@@ -102,8 +133,12 @@ impl Default for AppConfig {
             hide_on_close: true,
             show_in_dock: false,
             always_on_top: false,
+            translate_provider: TranslateProvider::BilibiliIndex,
             api_base: DEFAULT_API_BASE.to_string(),
             api_key: String::new(),
+            zhipu_api_key: String::new(),
+            zhipu_model: ZHIPU_DEFAULT_TEXT_MODEL.to_string(),
+            custom_model: String::new(),
             preset_rust_dev: true,
             preset_ai_paper: false,
             preset_jp_acg: false,

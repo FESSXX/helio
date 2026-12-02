@@ -7,6 +7,16 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 pub const DEFAULT_API_BASE: &str = "https://index-translate.bilibili.com/v1";
+pub const ZHIPU_API_BASE: &str = "https://open.bigmodel.cn/api/paas/v4";
+pub const ZHIPU_DEFAULT_TEXT_MODEL: &str = "glm-4.7-flash";
+pub const ZHIPU_DEFAULT_VISION_MODEL: &str = "glm-4.6v-flash";
+pub const ZHIPU_API_KEYS_URL: &str = "https://open.bigmodel.cn/usercenter/apikeys";
+
+pub const ZHIPU_FREE_MODELS: [&str; 3] = [
+    "glm-4.7-flash",
+    "glm-4-flash-250414",
+    "glm-4-flash",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ModelChoice {
@@ -149,6 +159,7 @@ pub struct DictCard {
 pub struct TranslateRequest {
     pub api_base: String,
     pub api_key: String,
+    pub model_override: String,
     pub text: String,
     pub source_lang: LangCode,
     pub target_lang: LangCode,
@@ -387,15 +398,72 @@ fn endpoint_url(api_base: &str) -> String {
     format!("{}/chat/completions", base.trim_end_matches('/'))
 }
 
-/// Stream text translation over SSE from Index-Translate (or any OpenAI-compatible API).
+fn is_zhipu_endpoint(api_base: &str) -> bool {
+    api_base.to_ascii_lowercase().contains("bigmodel.cn")
+}
+
+fn is_index_translate_endpoint(api_base: &str, model: &str) -> bool {
+    let base = api_base.trim();
+    base.is_empty()
+        || base.to_ascii_lowercase().contains("bilibili.com")
+        || model.starts_with("Index-Translate")
+}
+
+fn build_chat_payload(
+    api_base: &str,
+    model: &str,
+    messages: Value,
+    temperature: f32,
+    max_tokens: u32,
+    stream: bool,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("model".into(), json!(model));
+    obj.insert("messages".into(), messages);
+    obj.insert("temperature".into(), json!(temperature));
+    obj.insert("max_tokens".into(), json!(max_tokens));
+    obj.insert("stream".into(), json!(stream));
+
+    if is_index_translate_endpoint(api_base, model) {
+        obj.insert(
+            "chat_template_kwargs".into(),
+            json!({ "enable_thinking": false }),
+        );
+    } else if is_zhipu_endpoint(api_base) {
+        let low = model.to_ascii_lowercase();
+        // Disable slow thinking tokens on Zhipu GLM-4.5/4.6/4.7/5 hybrid-reasoning models for snappy translation.
+        if low.starts_with("glm-4.5")
+            || low.starts_with("glm-4.6")
+            || low.starts_with("glm-4.7")
+            || low.starts_with("glm-5")
+        {
+            obj.insert("thinking".into(), json!({ "type": "disabled" }));
+        }
+    }
+
+    Value::Object(obj)
+}
+
+/// Stream text translation over SSE from Index-Translate, Zhipu BigModel Flash, or any OpenAI-compatible API.
 pub async fn stream_translate<F>(req: TranslateRequest, mut on_chunk: F) -> Result<String, String>
 where
     F: FnMut(&str),
 {
+    if is_zhipu_endpoint(&req.api_base) && req.api_key.trim().is_empty() {
+        return Err(String::from(
+            "请先在设置中填写智谱 API Key（可在 open.bigmodel.cn 免费获取）",
+        ));
+    }
     let client = make_client()?;
     let relevant_terms = parse_relevant_glossary_terms(&req.glossary, &req.text);
     let has_constraints = !relevant_terms.is_empty() || !req.instruction.trim().is_empty();
-    let model = req.model.resolve(&req.text, has_constraints, false);
+    let model = if !req.model_override.trim().is_empty() {
+        req.model_override.trim().to_string()
+    } else {
+        req.model
+            .resolve(&req.text, has_constraints, false)
+            .to_string()
+    };
     let prompt = build_prompt(
         &req.text,
         req.target_lang,
@@ -404,14 +472,14 @@ where
         &req.glossary,
     );
 
-    let payload = json!({
-        "model": model,
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.0,
-        "max_tokens": 1536,
-        "stream": true,
-        "chat_template_kwargs": { "enable_thinking": false }
-    });
+    let payload = build_chat_payload(
+        &req.api_base,
+        &model,
+        json!([{"role": "user", "content": prompt}]),
+        0.0,
+        1536,
+        true,
+    );
 
     let mut builder = client.post(endpoint_url(&req.api_base)).json(&payload);
     if !req.api_key.trim().is_empty() {
@@ -668,25 +736,35 @@ where
         target_lang.zh_name()
     );
     let model = if model_override.trim().is_empty() {
-        "Index-Translate-35B-A3B"
+        if is_zhipu_endpoint(&api_base) {
+            ZHIPU_DEFAULT_VISION_MODEL
+        } else {
+            "Index-Translate-35B-A3B"
+        }
     } else {
         model_override.trim()
     };
 
-    let payload = json!({
-        "model": model,
-        "messages": [{
+    if is_zhipu_endpoint(&api_base) && api_key.trim().is_empty() {
+        return Err(String::from(
+            "请先在设置中填写智谱 API Key（可在 open.bigmodel.cn 免费获取）",
+        ));
+    }
+
+    let payload = build_chat_payload(
+        &api_base,
+        model,
+        json!([{
             "role": "user",
             "content": [
                 { "type": "image_url", "image_url": { "url": data_url } },
                 { "type": "text", "text": prompt }
             ]
-        }],
-        "temperature": 0.0,
-        "max_tokens": 1536,
-        "stream": true,
-        "chat_template_kwargs": { "enable_thinking": false }
-    });
+        }]),
+        0.0,
+        1536,
+        true,
+    );
 
     let mut builder = client.post(endpoint_url(&api_base)).json(&payload);
     if !api_key.trim().is_empty() {
@@ -718,17 +796,31 @@ where
 }
 
 /// Quick connectivity & latency probe against the configured OpenAI-compatible endpoint.
-pub async fn test_api_connection(api_base: &str, api_key: &str) -> Result<u128, String> {
+pub async fn test_api_connection(
+    api_base: &str,
+    api_key: &str,
+    model_override: &str,
+) -> Result<u128, String> {
+    if is_zhipu_endpoint(api_base) && api_key.trim().is_empty() {
+        return Err(String::from("请先填写智谱 API Key（可在 open.bigmodel.cn 免费获取）"));
+    }
     let client = make_client()?;
     let start = std::time::Instant::now();
-    let payload = json!({
-        "model": "Index-Translate-2B",
-        "messages": [{"role": "user", "content": "请将以下英语文本翻译为中文，直接输出翻译结果：Hello"}],
-        "temperature": 0.0,
-        "max_tokens": 16,
-        "stream": false,
-        "chat_template_kwargs": { "enable_thinking": false }
-    });
+    let model = if !model_override.trim().is_empty() {
+        model_override.trim()
+    } else if is_zhipu_endpoint(api_base) {
+        ZHIPU_DEFAULT_TEXT_MODEL
+    } else {
+        "Index-Translate-2B"
+    };
+    let payload = build_chat_payload(
+        api_base,
+        model,
+        json!([{"role": "user", "content": "请将以下英语文本翻译为中文，直接输出翻译结果：Hello"}]),
+        0.0,
+        16,
+        false,
+    );
     let mut builder = client.post(endpoint_url(api_base)).json(&payload);
     if !api_key.trim().is_empty() {
         builder = builder.bearer_auth(api_key.trim());
@@ -738,7 +830,10 @@ pub async fn test_api_connection(api_base: &str, api_key: &str) -> Result<u128, 
         .await
         .map_err(|e| format!("连接失败: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("端点返回 HTTP {}", resp.status()));
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        let brief: String = body.chars().take(120).collect();
+        return Err(format!("端点返回 HTTP {status} {brief}"));
     }
     Ok(start.elapsed().as_millis())
 }
@@ -747,9 +842,13 @@ pub async fn test_api_connection(api_base: &str, api_key: &str) -> Result<u128, 
 pub async fn fetch_word_gloss(
     api_base: &str,
     api_key: &str,
+    model_override: &str,
     text: &str,
     target_lang: LangCode,
 ) -> Result<GlossAnalysis, String> {
+    if is_zhipu_endpoint(api_base) && api_key.trim().is_empty() {
+        return Err(String::from("请先在设置中填写智谱 API Key"));
+    }
     let client = make_client()?;
     let reading_hint = if detect_language(text) == LangCode::Ja {
         "reading（该日语词的平假名读音，没有则为空字符串 \"\"）"
@@ -767,14 +866,21 @@ pub async fn fetch_word_gloss(
         text = text.trim()
     );
 
-    let payload = json!({
-        "model": "Index-Translate-35B-A3B",
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.0,
-        "max_tokens": 2048,
-        "stream": false,
-        "chat_template_kwargs": { "enable_thinking": false }
-    });
+    let model = if !model_override.trim().is_empty() {
+        model_override.trim()
+    } else if is_zhipu_endpoint(api_base) {
+        ZHIPU_DEFAULT_TEXT_MODEL
+    } else {
+        "Index-Translate-35B-A3B"
+    };
+    let payload = build_chat_payload(
+        api_base,
+        model,
+        json!([{"role": "user", "content": prompt}]),
+        0.0,
+        2048,
+        false,
+    );
 
     let mut builder = client.post(endpoint_url(api_base)).json(&payload);
     if !api_key.trim().is_empty() {
@@ -820,9 +926,13 @@ pub async fn fetch_word_gloss(
 pub async fn fetch_dict_card(
     api_base: &str,
     api_key: &str,
+    model_override: &str,
     word: &str,
     target_lang: LangCode,
 ) -> Result<DictCard, String> {
+    if is_zhipu_endpoint(api_base) && api_key.trim().is_empty() {
+        return Err(String::from("请先在设置中填写智谱 API Key"));
+    }
     let client = make_client()?;
     let prompt = format!(
         "请作为精简词典解析单词 \"{word}\"，目标释义语言为{tgt}。\n\
@@ -832,14 +942,21 @@ pub async fn fetch_dict_card(
         tgt = target_lang.zh_name()
     );
 
-    let payload = json!({
-        "model": "Index-Translate-35B-A3B",
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.0,
-        "max_tokens": 512,
-        "stream": false,
-        "chat_template_kwargs": { "enable_thinking": false }
-    });
+    let model = if !model_override.trim().is_empty() {
+        model_override.trim()
+    } else if is_zhipu_endpoint(api_base) {
+        ZHIPU_DEFAULT_TEXT_MODEL
+    } else {
+        "Index-Translate-35B-A3B"
+    };
+    let payload = build_chat_payload(
+        api_base,
+        model,
+        json!([{"role": "user", "content": prompt}]),
+        0.0,
+        512,
+        false,
+    );
 
     let mut builder = client.post(endpoint_url(api_base)).json(&payload);
     if !api_key.trim().is_empty() {
@@ -902,14 +1019,14 @@ async fn request_ocr_batch_once(
     model: &str,
     prompt: &str,
 ) -> Result<String, String> {
-    let payload = json!({
-        "model": model,
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.0,
-        "max_tokens": 2048,
-        "stream": false,
-        "chat_template_kwargs": { "enable_thinking": false }
-    });
+    let payload = build_chat_payload(
+        api_base,
+        model,
+        json!([{"role": "user", "content": prompt}]),
+        0.0,
+        2048,
+        false,
+    );
 
     let mut builder = client.post(endpoint_url(api_base)).json(&payload);
     if !api_key.trim().is_empty() {
@@ -936,17 +1053,22 @@ async fn request_ocr_batch_once(
     Ok(extract_json_slice(&stripped, '{', '}').to_string())
 }
 
-/// Batch-translate OCR text blocks using Index-Translate's native JSON key-preservation constraint,
-/// trying fast `Index-Translate-2B` on small batches with strict key-completeness verification and
-/// automatic escalation to `Index-Translate-35B-A3B` on any missing key or larger batches!
+/// Batch-translate OCR text blocks using JSON key-preservation constraints.
+/// Uses `model_override` directly when configured (e.g. Zhipu `glm-4.7-flash` or custom model);
+/// on Bilibili Index-Translate, tries fast `Index-Translate-2B` on small batches with strict
+/// key-completeness verification and automatically escalates to `Index-Translate-35B-A3B`.
 pub async fn translate_ocr_blocks(
     api_base: &str,
     api_key: &str,
+    model_override: &str,
     texts: &[String],
     target_lang: LangCode,
 ) -> Result<Vec<String>, String> {
     if texts.is_empty() {
         return Ok(Vec::new());
+    }
+    if is_zhipu_endpoint(api_base) && api_key.trim().is_empty() {
+        return Err(String::from("请先在设置中填写智谱 API Key"));
     }
     let client = make_client()?;
     let mut map = serde_json::Map::new();
@@ -964,21 +1086,38 @@ pub async fn translate_ocr_blocks(
         "",
     );
 
-    // Fast path: small batch on 2B (~350-480ms), strictly validating all keys before accepting.
-    if should_use_fast_ocr_model(texts) {
-        if let Ok(cleaned_2b) =
-            request_ocr_batch_once(&client, api_base, api_key, "Index-Translate-2B", &prompt).await
-        {
-            if let Ok(strict_out) = parse_ocr_json_strict(&cleaned_2b, texts.len()) {
-                return Ok(strict_out);
+    // Custom / Zhipu provider path: use configured model directly
+    let custom = model_override.trim();
+    let cleaned = if !custom.is_empty() || is_zhipu_endpoint(api_base) {
+        let model = if !custom.is_empty() {
+            custom
+        } else {
+            ZHIPU_DEFAULT_TEXT_MODEL
+        };
+        request_ocr_batch_once(&client, api_base, api_key, model, &prompt).await?
+    } else {
+        // Fast path: small batch on 2B (~350-480ms), strictly validating all keys before accepting.
+        if should_use_fast_ocr_model(texts) {
+            if let Ok(cleaned_2b) =
+                request_ocr_batch_once(&client, api_base, api_key, "Index-Translate-2B", &prompt)
+                    .await
+            {
+                if let Ok(strict_out) = parse_ocr_json_strict(&cleaned_2b, texts.len()) {
+                    return Ok(strict_out);
+                }
             }
         }
-    }
+        // Escalation / large-batch path: 35B-A3B
+        request_ocr_batch_once(
+            &client,
+            api_base,
+            api_key,
+            "Index-Translate-35B-A3B",
+            &prompt,
+        )
+        .await?
+    };
 
-    // Escalation / large-batch path: 35B-A3B with graceful per-key fallback only as last resort.
-    let cleaned =
-        request_ocr_batch_once(&client, api_base, api_key, "Index-Translate-35B-A3B", &prompt)
-            .await?;
     if let Ok(strict_out) = parse_ocr_json_strict(&cleaned, texts.len()) {
         return Ok(strict_out);
     }
@@ -1175,5 +1314,30 @@ mod tests {
         let info2 = dec2.next_frame(&mut buf2).unwrap();
         assert!(info2.width <= 800);
         assert!(buf2[..info2.buffer_size()].iter().all(|&b| b == 255));
+    }
+
+    #[test]
+    fn test_build_chat_payload_adapts_per_provider() {
+        let msgs = json!([{"role": "user", "content": "hi"}]);
+
+        // Bilibili Index-Translate gets vLLM chat_template_kwargs
+        let bili = build_chat_payload(DEFAULT_API_BASE, "Index-Translate-2B", msgs.clone(), 0.0, 64, true);
+        assert_eq!(bili.pointer("/chat_template_kwargs/enable_thinking"), Some(&json!(false)));
+        assert!(bili.get("thinking").is_none());
+
+        // Zhipu GLM-4.7-Flash gets native thinking.type = "disabled", NO chat_template_kwargs
+        let zhipu47 = build_chat_payload(ZHIPU_API_BASE, "glm-4.7-flash", msgs.clone(), 0.0, 64, true);
+        assert_eq!(zhipu47.pointer("/thinking/type"), Some(&json!("disabled")));
+        assert!(zhipu47.get("chat_template_kwargs").is_none());
+
+        // Zhipu GLM-4-Flash (non-reasoning) omits both extra fields cleanly
+        let zhipu4 = build_chat_payload(ZHIPU_API_BASE, "glm-4-flash", msgs.clone(), 0.0, 64, true);
+        assert!(zhipu4.get("thinking").is_none());
+        assert!(zhipu4.get("chat_template_kwargs").is_none());
+
+        // Generic OpenAI-compatible provider gets pure standard schema
+        let custom = build_chat_payload("https://api.openai.com/v1", "gpt-4o-mini", msgs, 0.0, 64, true);
+        assert!(custom.get("thinking").is_none());
+        assert!(custom.get("chat_template_kwargs").is_none());
     }
 }

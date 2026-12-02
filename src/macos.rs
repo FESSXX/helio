@@ -1303,3 +1303,18 @@ pub fn save_png_to_desktop(png_bytes: &[u8]) -> Result<String, String> {
     std::fs::write(&path, png_bytes).map_err(|e| format!("保存图片失败: {e}"))?;
     Ok(filename)
 }
+
+pub fn open_url(url: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").arg(url).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let _ = Command::new("xdg-open").arg(url).spawn();
+    }
+}
