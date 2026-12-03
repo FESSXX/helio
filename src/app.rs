@@ -122,6 +122,11 @@ pub enum AsyncEvent {
     DictError { req_id: u64, message: String },
     GlossWordDelta { req_id: u64, item: GlossItem },
     GlossClauseDelta { req_id: u64, clause: ClauseItem },
+    GlossProgress {
+        req_id: u64,
+        current: usize,
+        total: usize,
+    },
     GlossFinished {
         req_id: u64,
         source_text: String,
@@ -403,6 +408,7 @@ pub struct HelioApp {
     // In-Place Source Word-by-Word Hover/Sticky Gloss + Clause Breakdown State
     gloss_open: bool,
     gloss_loading: bool,
+    gloss_progress: Option<(usize, usize)>,
     gloss_error: Option<String>,
     gloss_items: Vec<GlossItem>,
     gloss_clauses: Vec<ClauseItem>,
@@ -478,6 +484,7 @@ impl HelioApp {
             dict_loading: false,
             gloss_open: auto_gloss,
             gloss_loading: false,
+            gloss_progress: None,
             gloss_error: None,
             gloss_items: Vec::new(),
             gloss_clauses: Vec::new(),
@@ -882,6 +889,7 @@ impl HelioApp {
         self.gloss_hover_idx = None;
         self.gloss_open_idx = None;
         self.gloss_loading = false;
+        self.gloss_progress = None;
         self.gloss_error = None;
 
         let (api_base, api_key, model_override, _) = self.active_engine();
@@ -968,28 +976,82 @@ impl HelioApp {
         if self.config.auto_gloss {
             self.gloss_open = true;
         }
-        // Run streaming gloss in parallel for Bilibili & CustomOpenAi for lowest latency!
-        // Only defer on ZhipuFree (strict 1-concurrency free tier) until translation finishes.
-        if self.gloss_open && self.config.translate_provider != TranslateProvider::ZhipuFree {
+        // Run streaming gloss in parallel when glossing foreign source text!
+        // Defer until `TextStreamFinished` when:
+        // 1. Translating Chinese -> Foreign (ZH->EN/JA/...), because gloss should analyze the
+        //    foreign translation (`self.result`) with Chinese definitions & phonetics!
+        // 2. ZhipuFree (strict 1-concurrency free tier).
+        if self.gloss_open
+            && !self.gloss_targets_translation()
+            && self.config.translate_provider != TranslateProvider::ZhipuFree
+        {
             self.start_gloss();
         }
     }
 
+    /// Resolve which text Intensive Study ("精读拆解") should break down and which language
+    /// its gloss definitions should be written in:
+    /// - Chinese -> Foreign (e.g. ZH->EN/JA): study the **foreign translation** with **Chinese** explanations
+    ///   & foreign phonetics/readings so users learn the English/Japanese vocabulary instead of Chinese!
+    /// - Foreign -> Chinese (or Foreign -> Foreign): study the **source text** with `target_lang` explanations.
+    fn resolve_gloss_subject(
+        source: &str,
+        result: &str,
+        source_lang: LangCode,
+        target_lang: LangCode,
+    ) -> (String, LangCode, bool) {
+        let src_trimmed = source.trim();
+        let eff_src = if source_lang == LangCode::Auto {
+            detect_language(src_trimmed)
+        } else {
+            source_lang
+        };
+        if eff_src == LangCode::Zh && target_lang != LangCode::Zh {
+            (result.trim().to_string(), LangCode::Zh, true)
+        } else {
+            (src_trimmed.to_string(), target_lang, false)
+        }
+    }
+
+    fn gloss_targets_translation(&self) -> bool {
+        let src_trimmed = self.source.trim();
+        if src_trimmed.is_empty() {
+            return false;
+        }
+        let eff_src = if self.source_lang == LangCode::Auto {
+            detect_language(src_trimmed)
+        } else {
+            self.source_lang
+        };
+        eff_src == LangCode::Zh && self.target_lang != LangCode::Zh
+    }
+
     fn start_gloss(&mut self) {
-        let text = self.source.trim().to_string();
-        if text.is_empty() || (self.gloss_source_snapshot == text && !self.gloss_items.is_empty()) {
+        let (text, explain_lang, uses_translation) = Self::resolve_gloss_subject(
+            &self.source,
+            &self.result,
+            self.source_lang,
+            self.target_lang,
+        );
+        if text.is_empty()
+            || (uses_translation && self.streaming)
+            || (self.gloss_source_snapshot == text
+                && self.gloss_error.is_none()
+                && !self.gloss_items.is_empty())
+        {
             return;
         }
         // Instant 0ms hit from 16-entry in-memory LRU gloss cache
         if let Some(pos) = self
             .gloss_cache
             .iter()
-            .position(|((k, lang), _)| *lang == self.target_lang && k == &text)
+            .position(|((k, lang), _)| *lang == explain_lang && k == &text)
         {
             if let Some(entry) = self.gloss_cache.remove(pos) {
                 let analysis = entry.1.clone();
                 self.gloss_cache.push_front(entry);
                 self.gloss_loading = false;
+                self.gloss_progress = None;
                 self.gloss_error = None;
                 self.gloss_source_snapshot = text;
                 self.gloss_items = analysis.words;
@@ -1003,6 +1065,7 @@ impl HelioApp {
             handle.abort();
         }
         self.gloss_loading = true;
+        self.gloss_progress = None;
         self.gloss_error = None;
         self.gloss_items.clear();
         self.gloss_clauses.clear();
@@ -1012,7 +1075,6 @@ impl HelioApp {
 
         let req_id = self.req_id;
         let (api_base, api_key, model_override, _) = self.active_engine();
-        let target_lang = self.target_lang;
         let bridge = self.bridge.clone();
 
         self.active_gloss_task = Some(self.rt.spawn(async move {
@@ -1022,13 +1084,20 @@ impl HelioApp {
                 &api_key,
                 &model_override,
                 &text,
-                target_lang,
+                explain_lang,
                 move |delta| match delta {
                     GlossStreamDelta::Word(item) => {
                         b_delta.push(AsyncEvent::GlossWordDelta { req_id, item });
                     }
                     GlossStreamDelta::Clause(clause) => {
                         b_delta.push(AsyncEvent::GlossClauseDelta { req_id, clause });
+                    }
+                    GlossStreamDelta::Progress { current, total } => {
+                        b_delta.push(AsyncEvent::GlossProgress {
+                            req_id,
+                            current,
+                            total,
+                        });
                     }
                 },
             )
@@ -1037,7 +1106,7 @@ impl HelioApp {
                 Ok(analysis) => bridge.push(AsyncEvent::GlossFinished {
                     req_id,
                     source_text: text,
-                    target_lang,
+                    target_lang: explain_lang,
                     analysis,
                 }),
                 Err(message) => bridge.push(AsyncEvent::GlossError { req_id, message }),
@@ -1101,6 +1170,7 @@ impl HelioApp {
         self.gloss_hover_idx = None;
         self.gloss_open_idx = None;
         self.gloss_loading = false;
+        self.gloss_progress = None;
         self.gloss_error = None;
         self.ocr_badge.clear();
         self.error_msg = None;
@@ -1597,10 +1667,13 @@ impl HelioApp {
                     {
                         self.pending_auto_copy = Some(self.result.clone());
                     }
-                    // Deferred sequential gloss only on ZhipuFree (strict 1-concurrency free tier)
+                    // Trigger deferred gloss when:
+                    // - Translating Chinese -> Foreign (glosses the newly completed foreign translation!)
+                    // - ZhipuFree (strict 1-concurrency free tier)
                     if self.gloss_open
-                        && self.config.translate_provider == TranslateProvider::ZhipuFree
                         && self.dict_card.is_none()
+                        && (self.gloss_targets_translation()
+                            || self.config.translate_provider == TranslateProvider::ZhipuFree)
                     {
                         self.start_gloss();
                     }
@@ -1648,6 +1721,13 @@ impl HelioApp {
                     self.gloss_error = None;
                     self.gloss_clauses.push(clause);
                 }
+                AsyncEvent::GlossProgress {
+                    req_id,
+                    current,
+                    total,
+                } if req_id == self.req_id => {
+                    self.gloss_progress = Some((current, total));
+                }
                 AsyncEvent::GlossFinished {
                     req_id,
                     source_text,
@@ -1655,6 +1735,7 @@ impl HelioApp {
                     analysis,
                 } if req_id == self.req_id => {
                     self.gloss_loading = false;
+                    self.gloss_progress = None;
                     self.gloss_error = None;
                     if self.gloss_items.is_empty() {
                         self.gloss_items = analysis.words.clone();
@@ -1670,8 +1751,9 @@ impl HelioApp {
                 }
                 AsyncEvent::GlossError { req_id, message } if req_id == self.req_id => {
                     self.gloss_loading = false;
+                    self.gloss_progress = None;
                     self.gloss_error = Some(message.clone());
-                    self.pending_toast = Some(format!("逐词解析失败：{message}"));
+                    self.pending_toast = Some(format!("精读解析失败：{message}"));
                 }
                 // --- Screenshot OCR Trigger (unified into main Translate workspace!) ---
                 AsyncEvent::ScreenshotCaptured {
@@ -1704,6 +1786,7 @@ impl HelioApp {
                         self.gloss_open = true;
                     }
                     if self.gloss_open
+                        && !self.gloss_targets_translation()
                         && self.config.translate_provider != TranslateProvider::ZhipuFree
                     {
                         self.start_gloss();
@@ -2446,6 +2529,10 @@ impl HelioApp {
             });
         }
         if let Some(word) = dict_lookup_word {
+            self.source_lang = LangCode::Auto;
+            if detect_language(&word) != LangCode::Zh {
+                self.target_lang = LangCode::Zh;
+            }
             self.source = word;
             self.start_translation();
         }
@@ -2457,7 +2544,10 @@ impl HelioApp {
         if !self.gloss_open || self.dict_card.is_some() {
             return;
         }
+        let waiting_for_translation =
+            self.streaming && self.gloss_targets_translation() && !self.gloss_loading;
         if !self.gloss_loading
+            && !waiting_for_translation
             && self.gloss_error.is_none()
             && self.gloss_items.is_empty()
             && self.gloss_clauses.is_empty()
@@ -2471,6 +2561,11 @@ impl HelioApp {
         let clauses = self.gloss_clauses.clone();
         let pad: f32 = if compact { 10.0 } else { 14.0 };
         let mut want_retry = false;
+        let study_title = if self.gloss_targets_translation() {
+            format!("{}精读拆解", self.target_lang.short_label())
+        } else {
+            String::from("精读拆解")
+        };
 
         ui.column()
             .w_fill()
@@ -2481,12 +2576,31 @@ impl HelioApp {
             .children(|ui| {
                 // Unified Card Header
                 ui.row().w_fill().items_center().gap(8).children(|ui| {
-                    ui.text("精读拆解").text_sm().font_semibold();
-                    if self.gloss_loading {
-                        ui.text("解析中…").text_sm().muted();
-                    } else if self.gloss_error.is_some() {
+                    ui.text(&study_title).text_sm().font_semibold();
+                    if waiting_for_translation {
+                        ui.text("等待译文完成后拆解…").text_sm().muted();
+                    } else if self.gloss_loading {
+                        let loading_label = match self.gloss_progress {
+                            Some((cur, tot)) if tot > 1 => {
+                                if word_count > 0 || clause_count > 0 {
+                                    format!("解析中（第 {cur}/{tot} 段 · {word_count} 词）…")
+                                } else {
+                                    format!("解析中（第 {cur}/{tot} 段）…")
+                                }
+                            }
+                            _ => {
+                                if word_count > 0 {
+                                    format!("解析中（{word_count} 词）…")
+                                } else {
+                                    String::from("解析中…")
+                                }
+                            }
+                        };
+                        ui.text(loading_label).text_sm().muted();
+                    } else if let Some(ref err_msg) = self.gloss_error {
                         let danger = ui.theme().danger;
-                        ui.text("解析失败").text_sm().text_color(danger);
+                        let brief: String = err_msg.chars().take(28).collect();
+                        ui.text(format!("解析中断：{brief}")).text_sm().text_color(danger);
                     } else {
                         let meta = match (word_count, clause_count) {
                             (w, c) if w > 0 && c > 0 => format!("{w} 词 · {c} 短句"),
@@ -2525,6 +2639,13 @@ impl HelioApp {
                             }
                             self.render_inline_source_gloss(ui, compact);
                         });
+                } else if waiting_for_translation {
+                    ui.text(format!(
+                        "译文生成完毕后将自动拆解{}词汇与短句…",
+                        self.target_lang.short_label()
+                    ))
+                    .text_sm()
+                    .muted();
                 } else if self.gloss_loading {
                     ui.text("正在流式拆解词汇与短句…").text_sm().muted();
                 }
@@ -2583,6 +2704,16 @@ impl HelioApp {
             });
 
         if want_retry {
+            let (text, explain_lang, _) = Self::resolve_gloss_subject(
+                &self.source,
+                &self.result,
+                self.source_lang,
+                self.target_lang,
+            );
+            self.gloss_cache
+                .retain(|((k, l), _)| !(*l == explain_lang && k == &text));
+            self.gloss_source_snapshot.clear();
+            self.gloss_error = None;
             self.start_gloss();
         }
     }
@@ -2739,6 +2870,7 @@ impl HelioApp {
                         self.streaming = false;
                         self.dict_loading = false;
                         self.gloss_loading = false;
+                        self.gloss_progress = None;
                         self.gloss_error = None;
                         self.partial_interrupted = false;
                         self.source.clear();
@@ -3717,6 +3849,7 @@ impl HelioApp {
             self.streaming = false;
             self.dict_loading = false;
             self.gloss_loading = false;
+            self.gloss_progress = None;
             self.gloss_error = None;
             self.partial_interrupted = false;
             self.ocr_badge.clear();
@@ -5381,5 +5514,41 @@ mod tests {
             HelioApp::format_resolved_engine_badge(&cfg, &cfg.custom_model),
             "自定义 · deepseek-v4.1-flash"
         );
+    }
+
+    #[test]
+    fn gloss_subject_targets_foreign_translation_for_zh_to_foreign() {
+        // Chinese -> English: study the English translation with Chinese explanations!
+        let (text, explain_lang, uses_translation) = HelioApp::resolve_gloss_subject(
+            "现在海外市场还是蓝海",
+            "The overseas market is still a blue ocean right now.",
+            LangCode::Auto,
+            LangCode::En,
+        );
+        assert_eq!(text, "The overseas market is still a blue ocean right now.");
+        assert_eq!(explain_lang, LangCode::Zh);
+        assert!(uses_translation);
+
+        // Chinese -> Japanese: study the Japanese translation with Chinese explanations!
+        let (text, explain_lang, uses_translation) = HelioApp::resolve_gloss_subject(
+            "你好世界",
+            "こんにちは世界",
+            LangCode::Zh,
+            LangCode::Ja,
+        );
+        assert_eq!(text, "こんにちは世界");
+        assert_eq!(explain_lang, LangCode::Zh);
+        assert!(uses_translation);
+
+        // English -> Chinese: study the English source with Chinese explanations!
+        let (text, explain_lang, uses_translation) = HelioApp::resolve_gloss_subject(
+            "The overseas market is still a blue ocean.",
+            "目前海外市场仍是蓝海。",
+            LangCode::Auto,
+            LangCode::Zh,
+        );
+        assert_eq!(text, "The overseas market is still a blue ocean.");
+        assert_eq!(explain_lang, LangCode::Zh);
+        assert!(!uses_translation);
     }
 }

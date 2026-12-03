@@ -891,12 +891,13 @@ where
         &req.glossary,
     );
 
+    let max_tokens = ((req.text.chars().count() as u32).saturating_mul(2)).clamp(1536, 4096);
     let payload = build_chat_payload(
         &req.api_base,
         &model,
         json!([{"role": "user", "content": prompt}]),
         0.0,
-        1536,
+        max_tokens,
         true,
     );
 
@@ -1264,6 +1265,8 @@ pub async fn test_api_connection(
 pub enum GlossStreamDelta {
     Word(GlossItem),
     Clause(ClauseItem),
+    /// Emitted when long text is automatically split into multiple sentence-aligned segments.
+    Progress { current: usize, total: usize },
 }
 
 /// Parse one compact pipe-delimited gloss line:
@@ -1273,46 +1276,313 @@ fn parse_gloss_pipe_line(raw_line: &str) -> Option<GlossStreamDelta> {
     let trimmed = raw_line
         .trim()
         .trim_start_matches(|c: char| matches!(c, '-' | '*' | '•' | '>' | ' '));
-    let trimmed = trimmed.trim();
-    if let Some(rest) = trimmed
-        .strip_prefix("W|")
-        .or_else(|| trimmed.strip_prefix("w|"))
-        .or_else(|| trimmed.strip_prefix("W｜"))
-    {
-        let normalized = rest.replace('｜', "|");
-        let parts: Vec<&str> = normalized.splitn(4, '|').collect();
-        if parts.len() == 4 {
-            let src = parts[0].trim();
-            let tgt = parts[3].trim();
-            if !src.is_empty() && !tgt.is_empty() {
-                return Some(GlossStreamDelta::Word(GlossItem {
-                    src: src.to_string(),
-                    reading: parts[1].trim().to_string(),
-                    pos: parts[2].trim().to_string(),
-                    tgt: tgt.to_string(),
-                }));
+    // Strip optional numbered list prefix like "1. " or "12) "
+    let trimmed = {
+        let digits_end = trimmed
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digits_end > 0 {
+            let after_num = &trimmed[digits_end..];
+            if let Some(rest) = after_num
+                .strip_prefix(". ")
+                .or_else(|| after_num.strip_prefix(") "))
+                .or_else(|| after_num.strip_prefix("、"))
+            {
+                rest.trim()
+            } else {
+                trimmed.trim()
             }
+        } else {
+            trimmed.trim()
         }
-    } else if let Some(rest) = trimmed
-        .strip_prefix("C|")
-        .or_else(|| trimmed.strip_prefix("c|"))
-        .or_else(|| trimmed.strip_prefix("C｜"))
-    {
-        let normalized = rest.replace('｜', "|");
-        let parts: Vec<&str> = normalized.splitn(3, '|').collect();
-        if parts.len() == 3 {
-            let src = parts[1].trim();
-            let tgt = parts[2].trim();
-            if !src.is_empty() && !tgt.is_empty() {
-                return Some(GlossStreamDelta::Clause(ClauseItem {
-                    role: parts[0].trim().to_string(),
-                    src: src.to_string(),
-                    tgt: tgt.to_string(),
-                }));
+    };
+    let normalized = trimmed.replace('｜', "|");
+    let mut split2 = normalized.splitn(2, '|');
+    let tag = split2.next()?.trim();
+    let rest = split2.next()?;
+    if tag.eq_ignore_ascii_case("W") {
+        let parts: Vec<&str> = rest.splitn(4, '|').collect();
+        match parts.as_slice() {
+            [src, reading, pos, tgt] => {
+                let src = src.trim();
+                let tgt = tgt.trim();
+                if !src.is_empty() && !tgt.is_empty() {
+                    return Some(GlossStreamDelta::Word(GlossItem {
+                        src: src.to_string(),
+                        reading: reading.trim().to_string(),
+                        pos: pos.trim().to_string(),
+                        tgt: tgt.to_string(),
+                    }));
+                }
             }
+            [src, mid, tgt] => {
+                let src = src.trim();
+                let mid = mid.trim();
+                let tgt = tgt.trim();
+                if !src.is_empty() && !tgt.is_empty() {
+                    let is_reading = mid.starts_with('/')
+                        || mid
+                            .chars()
+                            .any(|c| (0x3040..=0x30FF).contains(&(c as u32)));
+                    return Some(GlossStreamDelta::Word(GlossItem {
+                        src: src.to_string(),
+                        reading: if is_reading { mid.to_string() } else { String::new() },
+                        pos: if is_reading { String::new() } else { mid.to_string() },
+                        tgt: tgt.to_string(),
+                    }));
+                }
+            }
+            [src, tgt] => {
+                let src = src.trim();
+                let tgt = tgt.trim();
+                if !src.is_empty() && !tgt.is_empty() {
+                    return Some(GlossStreamDelta::Word(GlossItem {
+                        src: src.to_string(),
+                        reading: String::new(),
+                        pos: String::new(),
+                        tgt: tgt.to_string(),
+                    }));
+                }
+            }
+            _ => {}
+        }
+    } else if tag.eq_ignore_ascii_case("C") {
+        let parts: Vec<&str> = rest.splitn(3, '|').collect();
+        match parts.as_slice() {
+            [role, src, tgt] => {
+                let src = src.trim();
+                let tgt = tgt.trim();
+                if !src.is_empty() && !tgt.is_empty() {
+                    return Some(GlossStreamDelta::Clause(ClauseItem {
+                        role: role.trim().to_string(),
+                        src: src.to_string(),
+                        tgt: tgt.to_string(),
+                    }));
+                }
+            }
+            [src, tgt] => {
+                let src = src.trim();
+                let tgt = tgt.trim();
+                if !src.is_empty() && !tgt.is_empty() {
+                    return Some(GlossStreamDelta::Clause(ClauseItem {
+                        role: String::from("意群"),
+                        src: src.to_string(),
+                        tgt: tgt.to_string(),
+                    }));
+                }
+            }
+            _ => {}
         }
     }
     None
+}
+
+fn gloss_text_units(s: &str) -> usize {
+    s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
+}
+
+fn is_closing_quote_or_bracket(c: char) -> bool {
+    matches!(c, '"' | '\'' | ')' | ']' | '”' | '’' | '」' | '』' | '）' | '】' | '》')
+}
+
+/// Split a single paragraph into sentence units without breaking decimals (`1.91.1`, `0.42s`)
+/// or abbreviations glued to non-whitespace.
+fn split_paragraph_sentences(para: &str) -> Vec<String> {
+    let chars: Vec<(usize, char)> = para.char_indices().collect();
+    let n = chars.len();
+    let mut out = Vec::new();
+    let mut start_byte = 0usize;
+    let mut i = 0usize;
+
+    while i < n {
+        let (byte_idx, ch) = chars[i];
+        let is_cjk_end = matches!(ch, '。' | '！' | '？' | '；');
+        let is_ascii_end = matches!(ch, '.' | '!' | '?' | ';');
+        if is_cjk_end || is_ascii_end {
+            // Advance past repeated punctuation (`...`, `?!`) and trailing closing quotes/brackets
+            let mut j = i + 1;
+            while j < n && matches!(chars[j].1, '.' | '!' | '?' | '。' | '！' | '？') {
+                j += 1;
+            }
+            while j < n && is_closing_quote_or_bracket(chars[j].1) {
+                j += 1;
+            }
+            let boundary_ok = is_cjk_end || j >= n || chars[j].1.is_whitespace();
+            if boundary_ok {
+                let end_byte = if j < n { chars[j].0 } else { para.len() };
+                let seg = para[start_byte..end_byte].trim();
+                if !seg.is_empty() {
+                    out.push(seg.to_string());
+                }
+                while j < n && chars[j].1.is_whitespace() {
+                    j += 1;
+                }
+                start_byte = if j < n { chars[j].0 } else { para.len() };
+                i = j;
+                continue;
+            }
+        }
+        let _ = byte_idx;
+        i += 1;
+    }
+
+    if start_byte < para.len() {
+        let tail = para[start_byte..].trim();
+        if !tail.is_empty() {
+            out.push(tail.to_string());
+        }
+    }
+    out
+}
+
+/// Break an oversized single sentence at clause punctuation or whitespace/char boundaries so no
+/// LLM chunk ever exceeds safe output-token capacity.
+fn split_oversized_sentence(sentence: &str, max_units: usize) -> Vec<String> {
+    if gloss_text_units(sentence) <= max_units {
+        return vec![sentence.to_string()];
+    }
+    // Step 1: Split on clause delimiters (`,`, `，`, `、`, `:`, `：`, `—`)
+    let mut pieces = Vec::new();
+    let mut start = 0usize;
+    let chars: Vec<(usize, char)> = sentence.char_indices().collect();
+    for (idx, &(b, ch)) in chars.iter().enumerate() {
+        let is_clause_sep = matches!(ch, '，' | '、' | '：' | '—')
+            || (matches!(ch, ',' | ':')
+                && chars
+                    .get(idx + 1)
+                    .map(|(_, nc)| nc.is_whitespace())
+                    .unwrap_or(true));
+        if is_clause_sep {
+            let end = b + ch.len_utf8();
+            let piece = sentence[start..end].trim();
+            if !piece.is_empty() {
+                pieces.push(piece.to_string());
+            }
+            start = end;
+        }
+    }
+    if start < sentence.len() {
+        let tail = sentence[start..].trim();
+        if !tail.is_empty() {
+            pieces.push(tail.to_string());
+        }
+    }
+
+    // Step 2: Pack clause pieces up to `max_units`, hard-splitting any single piece still too long
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for piece in pieces {
+        if gloss_text_units(&piece) > max_units {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            // Hard split on whitespace or char boundary
+            let mut sub = String::new();
+            let mut sub_units = 0usize;
+            for ch in piece.chars() {
+                let u = if ch.is_ascii() { 1 } else { 2 };
+                if sub_units + u > max_units && !sub.is_empty() {
+                    if let Some(ws) = sub.rfind(char::is_whitespace) {
+                        if ws > sub.len() / 2 {
+                            let head = sub[..ws].trim().to_string();
+                            let rem = sub[ws..].trim_start().to_string();
+                            if !head.is_empty() {
+                                out.push(head);
+                            }
+                            sub = rem;
+                            sub_units = gloss_text_units(&sub);
+                        } else {
+                            out.push(sub.trim().to_string());
+                            sub.clear();
+                            sub_units = 0;
+                        }
+                    } else {
+                        out.push(sub.trim().to_string());
+                        sub.clear();
+                        sub_units = 0;
+                    }
+                }
+                sub.push(ch);
+                sub_units += u;
+            }
+            if !sub.trim().is_empty() {
+                out.push(sub.trim().to_string());
+            }
+            continue;
+        }
+        let sep = if cur.is_empty() {
+            ""
+        } else if cur.ends_with(|c: char| !c.is_ascii()) {
+            ""
+        } else {
+            " "
+        };
+        if !cur.is_empty() && gloss_text_units(&cur) + sep.len() + gloss_text_units(&piece) > max_units
+        {
+            out.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push_str(sep);
+        }
+        cur.push_str(&piece);
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
+}
+
+/// Split source text into balanced sentence-respecting chunks for complete long-text glossing.
+/// - Short inputs (<= 220 weighted units, ~35-45 English words or ~110 CJK chars) stay as 1 chunk
+///   for zero extra latency.
+/// - Longer paragraphs / articles split cleanly at paragraph & sentence boundaries so the LLM
+///   completes EVERY word and EVERY clause without stopping early or hitting output token limits.
+pub(crate) fn split_gloss_chunks(text: &str) -> Vec<String> {
+    const TARGET_UNITS: usize = 200;
+    const MAX_UNITS: usize = 240;
+
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if gloss_text_units(trimmed) <= MAX_UNITS && !trimmed.contains("\n\n") {
+        return vec![trimmed.to_string()];
+    }
+
+    let mut chunks = Vec::new();
+    for raw_para in trimmed.split('\n') {
+        let para = raw_para.trim();
+        if para.is_empty() {
+            continue;
+        }
+        let sentences = split_paragraph_sentences(para);
+        let mut cur = String::new();
+        for sentence in sentences {
+            for part in split_oversized_sentence(&sentence, MAX_UNITS) {
+                let sep = if cur.is_empty() {
+                    ""
+                } else if cur.ends_with(|c: char| !c.is_ascii()) {
+                    ""
+                } else {
+                    " "
+                };
+                if !cur.is_empty()
+                    && gloss_text_units(&cur) + sep.len() + gloss_text_units(&part) > TARGET_UNITS
+                {
+                    chunks.push(std::mem::take(&mut cur));
+                }
+                if !cur.is_empty() {
+                    cur.push_str(sep);
+                }
+                cur.push_str(&part);
+            }
+        }
+        if !cur.trim().is_empty() {
+            chunks.push(cur.trim().to_string());
+        }
+    }
+    chunks
 }
 
 fn parse_gloss_json_fallback(stripped: &str) -> Result<GlossAnalysis, String> {
@@ -1331,60 +1601,42 @@ fn parse_gloss_json_fallback(stripped: &str) -> Result<GlossAnalysis, String> {
     })
 }
 
-/// Stream atomic word-by-word gloss tokens AND structural clause breakdown line-by-line over SSE.
-/// Uses a compact pipe-delimited protocol (`W|src|reading|pos|tgt` and `C|role|src|tgt`) that cuts
-/// output tokens by ~60% and lights up the first word chip immediately as soon as line 1 arrives,
-/// with automatic JSON fallback if a model replies in JSON format.
-pub async fn stream_word_gloss<F>(
+/// Stream one sentence-aligned chunk of word-by-word gloss & clause breakdown over SSE.
+async fn stream_word_gloss_chunk<F>(
+    client: &Client,
     api_base: &str,
     api_key: &str,
-    model_override: &str,
-    text: &str,
+    model: &str,
+    chunk_text: &str,
     target_lang: LangCode,
-    mut on_delta: F,
+    reading_hint: &str,
+    on_delta: &mut F,
 ) -> Result<GlossAnalysis, String>
 where
     F: FnMut(GlossStreamDelta),
 {
-    // Non-LLM keyless translators (Google/MyMemory) seamlessly borrow keyless Bilibili Index-Translate for word gloss!
-    let (api_base, api_key, model_override) = if is_builtin_non_llm(api_base) {
-        (DEFAULT_API_BASE, "", "")
+    let meaning_spec = if target_lang == LangCode::Zh {
+        String::from("2~6字中文释义")
     } else {
-        (api_base, api_key, model_override)
-    };
-    if api_key.trim().is_empty() {
-        if let Some(hint) = required_key_hint(api_base) {
-            return Err(hint.to_string());
-        }
-    }
-    let client = make_client()?;
-    let reading_hint = if detect_language(text) == LangCode::Ja {
-        "日语平假名读音(无则留空)"
-    } else {
-        "仅英文实词给简短音标如/ɪˈfem.ər.əl/，其余留空"
+        format!("简短{}释义", target_lang.zh_name())
     };
     let prompt = format!(
-        "对原文做精读解析，严格按行直接输出（禁止解释、编号或代码块）：\n\
-         先逐词输出5~14行（每行1词或紧密复合词，按原文顺序）：\n\
-         W|原文词|读音|词性|2~6字{tgt}释义\n\
-         再按意群输出2~4行：\n\
+        "对下面这段原文做完整精读拆解，必须同时输出 W| 逐词行和 C| 短句意群行，严格按行直接输出（禁止解释、编号、空行外多余文字或代码块）：\n\
+         1. 按原文从头到尾的顺序，逐词输出原文中的所有词汇/紧密词组（必须完整覆盖到句尾，不要省略后半段，仅跳过纯标点）：\n\
+         W|原文词|读音|词性|{meaning_spec}\n\
+         2. 紧接着按意群/分句从头到尾完整拆分整段原文（每句都必须有对应的 C| 行）：\n\
          C|角色|短句原文|短句{tgt}译文\n\
-         要求：读音={reading_hint}；词性简写(n/v/adj/adv/prep/术语)；角色如主语/主干/状语/从句。\n\
+         要求：读音={reading_hint}；词性简写(n/v/adj/adv/prep/conj/术语)；角色如主语/主干/定语/状语/从句/并列句。\n\
          示例：\n\
          W|ephemeral|/ɪˈfem.ər.əl/|adj|短暂的\n\
-         C|主干|Zero-context rendering keeps power near zero|零上下文渲染让功耗趋近于零\n\n\
+         W|rendering|/ˈren.dər.ɪŋ/|n|渲染\n\
+         C|主干|Zero-context rendering keeps power near zero|零上下文渲染让功耗趋近于零\n\
+         C|状语|even under heavy load|即使在高负载下\n\n\
          原文：\n{text}",
         tgt = target_lang.zh_name(),
-        text = text.trim()
+        text = chunk_text.trim()
     );
 
-    let model = if !model_override.trim().is_empty() {
-        model_override.trim()
-    } else if is_zhipu_endpoint(api_base) {
-        ZHIPU_DEFAULT_TEXT_MODEL
-    } else {
-        "Index-Translate-35B-A3B"
-    };
     let url = endpoint_url(api_base);
 
     for attempt in 0..2 {
@@ -1393,7 +1645,7 @@ where
             model,
             json!([{"role": "user", "content": prompt}]),
             0.0,
-            1536,
+            3072,
             true,
         );
         let mut builder = client.post(&url).json(&payload);
@@ -1440,6 +1692,7 @@ where
                 match &delta {
                     GlossStreamDelta::Word(w) => analysis.words.push(w.clone()),
                     GlossStreamDelta::Clause(c) => analysis.clauses.push(c.clone()),
+                    GlossStreamDelta::Progress { .. } => {}
                 }
                 on_delta(delta);
             }
@@ -1460,7 +1713,7 @@ where
                 while let Some(pos) = pending_line.find('\n') {
                     let line = pending_line[..pos].to_string();
                     pending_line.drain(..=pos);
-                    emit_line(&line, &mut analysis, &mut on_delta);
+                    emit_line(&line, &mut analysis, on_delta);
                 }
             };
             if let Some(txt) = parser.push_chunk(&chunk, &mut chunk_handler) {
@@ -1477,14 +1730,13 @@ where
                 while let Some(pos) = pending_line.find('\n') {
                     let line = pending_line[..pos].to_string();
                     pending_line.drain(..=pos);
-                    emit_line(&line, &mut analysis, &mut on_delta);
+                    emit_line(&line, &mut analysis, on_delta);
                 }
             };
             match parser.finish(&mut chunk_handler) {
                 Ok(txt) => txt,
                 Err(e) => {
                     if !analysis.words.is_empty() {
-                        // Already streamed valid words; return gracefully instead of discarding.
                         return Ok(analysis);
                     }
                     if attempt == 0 {
@@ -1501,7 +1753,7 @@ where
                 .unwrap_or("");
             let stripped = strip_think(content);
             for line in stripped.lines() {
-                emit_line(line, &mut analysis, &mut on_delta);
+                emit_line(line, &mut analysis, on_delta);
             }
             stripped
         } else {
@@ -1511,7 +1763,7 @@ where
         // Flush final trailing line if stream ended without trailing newline
         if !pending_line.trim().is_empty() {
             let tail = std::mem::take(&mut pending_line);
-            emit_line(&tail, &mut analysis, &mut on_delta);
+            emit_line(&tail, &mut analysis, on_delta);
         }
 
         if !analysis.words.is_empty() || !analysis.clauses.is_empty() {
@@ -1536,6 +1788,87 @@ where
     }
 
     Err(String::from("精读解析请求重试后仍失败"))
+}
+
+/// Stream atomic word-by-word gloss tokens AND structural clause breakdown line-by-line over SSE.
+/// Automatically chunks long paragraphs/articles along sentence & paragraph boundaries so every
+/// single word and clause is completely analyzed without stopping early or hitting output limits.
+pub async fn stream_word_gloss<F>(
+    api_base: &str,
+    api_key: &str,
+    model_override: &str,
+    text: &str,
+    target_lang: LangCode,
+    mut on_delta: F,
+) -> Result<GlossAnalysis, String>
+where
+    F: FnMut(GlossStreamDelta),
+{
+    // Non-LLM keyless translators (Google/MyMemory) seamlessly borrow keyless Bilibili Index-Translate for word gloss!
+    let (api_base, api_key, model_override) = if is_builtin_non_llm(api_base) {
+        (DEFAULT_API_BASE, "", "")
+    } else {
+        (api_base, api_key, model_override)
+    };
+    if api_key.trim().is_empty() {
+        if let Some(hint) = required_key_hint(api_base) {
+            return Err(hint.to_string());
+        }
+    }
+    let client = make_client()?;
+    let reading_hint = if detect_language(text) == LangCode::Ja {
+        "日语平假名读音(无则留空)"
+    } else {
+        "仅英文实词给简短音标如/ɪˈfem.ər.əl/，其余留空"
+    };
+    let model = if !model_override.trim().is_empty() {
+        model_override.trim()
+    } else if is_zhipu_endpoint(api_base) {
+        ZHIPU_DEFAULT_TEXT_MODEL
+    } else {
+        "Index-Translate-35B-A3B"
+    };
+
+    let chunks = split_gloss_chunks(text);
+    if chunks.is_empty() {
+        return Ok(GlossAnalysis::default());
+    }
+
+    let total = chunks.len();
+    let mut combined = GlossAnalysis::default();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        if total > 1 {
+            on_delta(GlossStreamDelta::Progress {
+                current: idx + 1,
+                total,
+            });
+        }
+        match stream_word_gloss_chunk(
+            &client,
+            api_base,
+            api_key,
+            model,
+            chunk,
+            target_lang,
+            reading_hint,
+            &mut on_delta,
+        )
+        .await
+        {
+            Ok(part) => {
+                combined.words.extend(part.words);
+                combined.clauses.extend(part.clauses);
+            }
+            Err(e) => {
+                if total > 1 {
+                    return Err(format!("第 {}/{total} 段解析中断：{e}", idx + 1));
+                }
+                return Err(e);
+            }
+        }
+    }
+
+    Ok(combined)
 }
 
 fn split_leading_pos(line: &str) -> (String, String) {
@@ -2136,7 +2469,54 @@ mod tests {
             }
             other => panic!("expected Clause, got {other:?}"),
         }
+        match parse_gloss_pipe_line("1. W | ephemeral | /ɪˈfem.ər.əl/ | adj | 短暂的") {
+            Some(GlossStreamDelta::Word(w)) => {
+                assert_eq!(w.src, "ephemeral");
+                assert_eq!(w.tgt, "短暂的");
+            }
+            other => panic!("expected numbered Word, got {other:?}"),
+        }
+        match parse_gloss_pipe_line("C|The overseas market is still a blue ocean|目前海外市场仍是蓝海") {
+            Some(GlossStreamDelta::Clause(c)) => {
+                assert_eq!(c.role, "意群");
+                assert_eq!(c.src, "The overseas market is still a blue ocean");
+            }
+            other => panic!("expected 2-field fallback Clause, got {other:?}"),
+        }
         assert!(parse_gloss_pipe_line("```").is_none());
+    }
+
+    #[test]
+    fn test_split_gloss_chunks_handles_long_multilingual_text() {
+        // Short sentence stays in a single chunk
+        let short = "Zero-context rendering keeps power near zero.";
+        assert_eq!(split_gloss_chunks(short), vec![short.to_string()]);
+
+        // Multi-sentence English text with version/decimals does not break numbers and packs cleanly
+        let long_en = "Rust 1.91.1 compiles fast in 0.42s and produces compact native binaries. \
+            When translating long technical paragraphs, single-shot prompts often truncate the tail. \
+            Splitting along sentence boundaries guarantees every single word and clause is analyzed thoroughly. \
+            Users also see smooth streaming progress across every segment without waiting for the entire document.";
+        let chunks = split_gloss_chunks(long_en);
+        assert!(chunks.len() >= 2, "expected multiple chunks, got {:?}", chunks);
+        assert!(chunks.iter().any(|c| c.contains("Rust 1.91.1") && c.contains("0.42s")));
+        let rejoined = chunks.join(" ");
+        assert!(rejoined.contains("entire document."));
+
+        // Long Japanese text splits cleanly on 。 without panicking on UTF-8 boundaries
+        let long_ja = "これは非常に長い日本語の文章であり、複数の文から構成されています。\
+            従来の精読機能では行数制限とトークン上限のために後半が途中で切れてしまいました。\
+            文単位で自動的に分割して順番にストリーミング解析することで、最後まで漏れなく丁寧に解説できます。\
+            さらにユーザーは現在の進捗もリアルタイムで確認できるので安心です。";
+        let ja_chunks = split_gloss_chunks(long_ja);
+        assert!(ja_chunks.len() >= 2, "expected multiple Japanese chunks, got {:?}", ja_chunks);
+        assert!(ja_chunks.last().unwrap().contains("安心です。"));
+
+        // Oversized punctuation-free run-on sentence splits safely within bounds
+        let run_on = "word ".repeat(90);
+        let run_chunks = split_gloss_chunks(&run_on);
+        assert!(run_chunks.len() >= 2);
+        assert!(run_chunks.iter().all(|c| gloss_text_units(c) <= 240));
     }
 
     #[test]
