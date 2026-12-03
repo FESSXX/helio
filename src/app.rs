@@ -622,24 +622,23 @@ impl HelioApp {
         }
     }
 
-    /// Resolve active translation engine `(api_base, api_key, text_model_override, default_vision_model)`
-    /// based on `self.config.translate_provider`.
-    fn active_engine(&self) -> (String, String, String, String) {
-        let p = self.config.translate_provider;
+    /// Pure engine resolver: maps `(config, custom_api_base, custom_api_key)` to
+    /// `(api_base, api_key, text_model_override, default_vision_model)`.
+    /// Keeps built-in providers (including `BilibiliIndex`) strictly isolated from
+    /// `CustomOpenAi`'s `api_base` and `api_key`.
+    fn resolve_engine(
+        cfg: &AppConfig,
+        custom_api_base: &str,
+        custom_api_key: &str,
+    ) -> (String, String, String, String) {
+        let p = cfg.translate_provider;
         match p {
-            TranslateProvider::BilibiliIndex => {
-                let base = if self.api_base.trim().is_empty() {
-                    DEFAULT_API_BASE.to_string()
-                } else {
-                    self.api_base.trim().to_string()
-                };
-                (
-                    base,
-                    self.api_key.trim().to_string(),
-                    String::new(),
-                    String::from("Index-Translate-35B-A3B"),
-                )
-            }
+            TranslateProvider::BilibiliIndex => (
+                DEFAULT_API_BASE.to_string(),
+                String::new(),
+                String::new(),
+                String::from("Index-Translate-35B-A3B"),
+            ),
             TranslateProvider::GoogleFree | TranslateProvider::MyMemoryFree => (
                 p.api_base_url().to_string(),
                 String::new(),
@@ -648,8 +647,8 @@ impl HelioApp {
             ),
             TranslateProvider::ZhipuFree => (
                 p.api_base_url().to_string(),
-                self.config.provider_key(p),
-                self.config.provider_model(p),
+                cfg.provider_key(p),
+                cfg.provider_model(p),
                 ZHIPU_DEFAULT_VISION_MODEL.to_string(),
             ),
             TranslateProvider::SiliconFlowFree
@@ -657,24 +656,30 @@ impl HelioApp {
             | TranslateProvider::GroqFree
             | TranslateProvider::GeminiFree
             | TranslateProvider::OpenRouterFree => {
-                let model = self.config.provider_model(p);
+                let model = cfg.provider_model(p);
                 (
                     p.api_base_url().to_string(),
-                    self.config.provider_key(p),
+                    cfg.provider_key(p),
                     model.clone(),
                     model,
                 )
             }
             TranslateProvider::CustomOpenAi => {
-                let model = self.config.custom_model.trim().to_string();
+                let model = cfg.custom_model.trim().to_string();
                 (
-                    self.api_base.trim().to_string(),
-                    self.api_key.trim().to_string(),
+                    custom_api_base.trim().to_string(),
+                    custom_api_key.trim().to_string(),
                     model.clone(),
                     model,
                 )
             }
         }
+    }
+
+    /// Resolve active translation engine `(api_base, api_key, text_model_override, default_vision_model)`
+    /// based on `self.config.translate_provider`.
+    fn active_engine(&self) -> (String, String, String, String) {
+        Self::resolve_engine(&self.config, &self.api_base, &self.api_key)
     }
 
     fn start_translation(&mut self) {
@@ -4104,6 +4109,9 @@ impl HelioApp {
 
                             match cur_provider {
                                 TranslateProvider::BilibiliIndex => {
+                                    ui.text(format!("官方免 Key 端点：{DEFAULT_API_BASE}"))
+                                        .text_sm()
+                                        .muted();
                                     ui.row().w_fill().gap(12).items_center().children(|ui| {
                                         ui.row().w(108).children(|ui| {
                                             ui.text("模型策略").text_sm();
@@ -4287,7 +4295,6 @@ impl HelioApp {
                                     if ui.button("切回 B 站免费端点").ghost().small().clicked() {
                                         self.config.translate_provider =
                                             TranslateProvider::BilibiliIndex;
-                                        self.api_base = DEFAULT_API_BASE.to_string();
                                         self.api_dirty = false;
                                         config_dirty = true;
                                         self.pending_toast =
@@ -4949,5 +4956,36 @@ mod tests {
             merge_ocr_blocks_to_text(&blocks),
             "Hello world\nSecond line\n\nNew paragraph"
         );
+    }
+
+    #[test]
+    fn bilibili_provider_is_isolated_from_custom_openai_endpoint() {
+        let mut cfg = AppConfig::default();
+        cfg.translate_provider = TranslateProvider::CustomOpenAi;
+        cfg.custom_model = "deepseek-v4.1-flash".to_string();
+        let custom_base = "http://127.0.0.1:3425/v1";
+        let custom_key = "sk-custom-secret";
+
+        let (base, key, model, vision) = HelioApp::resolve_engine(&cfg, custom_base, custom_key);
+        assert_eq!(base, custom_base);
+        assert_eq!(key, custom_key);
+        assert_eq!(model, "deepseek-v4.1-flash");
+        assert_eq!(vision, "deepseek-v4.1-flash");
+
+        // Switching back to BilibiliIndex must strictly route to DEFAULT_API_BASE with no API key,
+        // even while CustomOpenAi's saved URL/key remain populated in memory/config.
+        cfg.translate_provider = TranslateProvider::BilibiliIndex;
+        let (base, key, model, vision) = HelioApp::resolve_engine(&cfg, custom_base, custom_key);
+        assert_eq!(base, DEFAULT_API_BASE);
+        assert!(key.is_empty());
+        assert!(model.is_empty());
+        assert_eq!(vision, "Index-Translate-35B-A3B");
+
+        // Switching back to CustomOpenAi preserves the user's custom endpoint intact.
+        cfg.translate_provider = TranslateProvider::CustomOpenAi;
+        let (base, key, model, _) = HelioApp::resolve_engine(&cfg, custom_base, custom_key);
+        assert_eq!(base, custom_base);
+        assert_eq!(key, custom_key);
+        assert_eq!(model, "deepseek-v4.1-flash");
     }
 }
