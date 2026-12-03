@@ -1723,47 +1723,75 @@ func emitLiveTextReply(_ reply: LiveTextReply, code: Int32) -> Never {
     exit(code)
 }
 
+@available(macOS 13.0, *)
+@MainActor
+private func queryLiveTextCleanly(imageUrl: URL) async -> String? {
+    let analyzer = ImageAnalyzer()
+    let config = ImageAnalyzer.Configuration([.text])
+    guard let analysis = try? await analyzer.analyze(imageAt: imageUrl, orientation: .up, configuration: config) else {
+        return nil
+    }
+    let transcript = analysis.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+    return transcript.isEmpty ? nil : transcript
+}
+
 func runLiveText(imagePath: String) {
-    guard let rawImage = loadCGImage(path: imagePath) else {
+    let imageUrl = URL(fileURLWithPath: imagePath)
+    guard FileManager.default.fileExists(atPath: imagePath) else {
         emitLiveTextReply(
             LiveTextReply(ok: false, engine: "livetext", text: nil, blocks: nil, error: "Failed to load image: \(imagePath)"),
             code: 1
         )
     }
-    let cgImage = upscaleSmallImageForOCR(rawImage)
 
     if #available(macOS 13.0, *), ImageAnalyzer.isSupported {
+        var finalReply: LiveTextReply? = nil
+        var finalCode: Int32 = 0
+
         // Hard 6-second timeout guard so a stalled mediaanalysisd never hangs Helio.
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 6.0) {
-            switch performOCR(imagePath: imagePath) {
-            case .success(let blocks):
-                emitLiveTextReply(LiveTextReply(ok: true, engine: "vision", text: nil, blocks: blocks, error: nil), code: 0)
-            case .failure(let err):
-                emitLiveTextReply(LiveTextReply(ok: false, engine: "vision", text: nil, blocks: nil, error: err.message), code: 1)
+            DispatchQueue.main.async {
+                if finalReply != nil { return }
+                switch performOCR(imagePath: imagePath) {
+                case .success(let blocks):
+                    finalReply = LiveTextReply(ok: true, engine: "vision", text: nil, blocks: blocks, error: nil)
+                    finalCode = 0
+                case .failure(let err):
+                    finalReply = LiveTextReply(ok: false, engine: "vision", text: nil, blocks: nil, error: err.message)
+                    finalCode = 1
+                }
+                CFRunLoopStop(CFRunLoopGetMain())
             }
         }
 
         Task { @MainActor in
-            let analyzer = ImageAnalyzer()
-            let config = ImageAnalyzer.Configuration([.text])
-            if let analysis = try? await analyzer.analyze(cgImage, orientation: .up, configuration: config) {
-                let transcript = analysis.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !transcript.isEmpty {
-                    emitLiveTextReply(
-                        LiveTextReply(ok: true, engine: "livetext", text: transcript, blocks: nil, error: nil),
-                        code: 0
-                    )
+            // Scope ImageAnalyzer inside helper so its XPC session closes cleanly BEFORE process exit!
+            if let transcript = await queryLiveTextCleanly(imageUrl: imageUrl) {
+                if finalReply == nil {
+                    finalReply = LiveTextReply(ok: true, engine: "livetext", text: transcript, blocks: nil, error: nil)
+                    finalCode = 0
+                    CFRunLoopStop(CFRunLoopGetMain())
                 }
+                return
             }
             // Empty or failed Live Text -> seamless fallback to Apple Vision VNRecognizeTextRequest
-            switch performOCR(imagePath: imagePath) {
-            case .success(let blocks):
-                emitLiveTextReply(LiveTextReply(ok: true, engine: "vision", text: nil, blocks: blocks, error: nil), code: 0)
-            case .failure(let err):
-                emitLiveTextReply(LiveTextReply(ok: false, engine: "vision", text: nil, blocks: nil, error: err.message), code: 1)
+            if finalReply == nil {
+                switch performOCR(imagePath: imagePath) {
+                case .success(let blocks):
+                    finalReply = LiveTextReply(ok: true, engine: "vision", text: nil, blocks: blocks, error: nil)
+                    finalCode = 0
+                case .failure(let err):
+                    finalReply = LiveTextReply(ok: false, engine: "vision", text: nil, blocks: nil, error: err.message)
+                    finalCode = 1
+                }
+                CFRunLoopStop(CFRunLoopGetMain())
             }
         }
-        RunLoop.main.run()
+        CFRunLoopRun()
+        if let reply = finalReply {
+            emitLiveTextReply(reply, code: finalCode)
+        }
+        exit(1)
     } else {
         switch performOCR(imagePath: imagePath) {
         case .success(let blocks):
