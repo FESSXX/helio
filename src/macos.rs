@@ -653,6 +653,7 @@ pub fn hide_windows_for_capture_async() {
             return;
         };
         let app = NSApplication::sharedApplication(mtm);
+        let was_frontmost = app.isActive();
         let mut any_visible = false;
         for win in app.windows().iter() {
             if !win.styleMask().contains(NSWindowStyleMask::Titled) {
@@ -663,7 +664,12 @@ pub fn hide_windows_for_capture_async() {
                 win.orderOut(None);
             }
         }
-        CAPTURE_HIDDEN_WAS_VISIBLE.store(any_visible, std::sync::atomic::Ordering::SeqCst);
+        // Only restore Helio on cancel if Helio itself was the active foreground app before capture!
+        // When triggered via ⌥S from another app, pressing Esc stays 100% silent and never pops up Helio.
+        CAPTURE_HIDDEN_WAS_VISIBLE.store(
+            was_frontmost && any_visible,
+            std::sync::atomic::Ordering::SeqCst,
+        );
     }
 
     unsafe {
