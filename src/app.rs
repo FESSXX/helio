@@ -410,7 +410,6 @@ pub struct HelioApp {
     gloss_hover_idx: Option<usize>,
     gloss_open_idx: Option<usize>,
     gloss_cache: VecDeque<((String, LangCode), GlossAnalysis)>,
-    source_editing: bool,
     ocr_badge: String,
 
     // Document translation workspace (MD / TXT / SRT / VTT / DOCX / PDF)
@@ -486,7 +485,6 @@ impl HelioApp {
             gloss_hover_idx: None,
             gloss_open_idx: None,
             gloss_cache: VecDeque::with_capacity(16),
-            source_editing: false,
             ocr_badge: String::new(),
             doc_session: DocSession::new(),
             direct_replace_task: None,
@@ -883,7 +881,6 @@ impl HelioApp {
         self.gloss_source_snapshot.clear();
         self.gloss_hover_idx = None;
         self.gloss_open_idx = None;
-        self.source_editing = false;
         self.gloss_loading = false;
         self.gloss_error = None;
 
@@ -1105,7 +1102,6 @@ impl HelioApp {
         self.gloss_open_idx = None;
         self.gloss_loading = false;
         self.gloss_error = None;
-        self.source_editing = false;
         self.ocr_badge.clear();
         self.error_msg = None;
         self.partial_interrupted = false;
@@ -1172,7 +1168,11 @@ impl HelioApp {
                         bridge.push(AsyncEvent::OcrSourceReady {
                             req_id,
                             source_text: source_text.clone(),
-                            engine_badge: format!("{} · {}ms", ocr::system_ocr_label(), ocr_ms),
+                            engine_badge: format!(
+                                "{} · {}ms",
+                                ocr::system_ocr_short_label(),
+                                ocr_ms
+                            ),
                         });
 
                         let effective_target =
@@ -1272,7 +1272,6 @@ impl HelioApp {
             }
             Some(macos::ClipboardContent::Text(txt)) => {
                 self.source = txt;
-                self.source_editing = false;
                 self.ocr_badge.clear();
                 self.start_translation();
             }
@@ -2448,65 +2447,144 @@ impl HelioApp {
         }
         if let Some(word) = dict_lookup_word {
             self.source = word;
-            self.source_editing = false;
             self.start_translation();
         }
     }
 
-    /// Clean structural clause / short-sentence breakdown shown below the hero translation when gloss is active.
-    fn render_clause_breakdown(&mut self, ui: &mut Ui<'_>) {
-        if !self.gloss_open || self.gloss_clauses.is_empty() || self.dict_card.is_some() {
+    /// Unified "精读拆解" card grouping word-by-word interactive gloss AND clause breakdown
+    /// together in ONE cohesive study block right beneath the translation.
+    fn render_unified_study_section(&mut self, ui: &mut Ui<'_>, compact: bool) {
+        if !self.gloss_open || self.dict_card.is_some() {
             return;
         }
-        let is_dark = ui.theme().is_dark();
-        let clauses = self.gloss_clauses.clone();
+        if !self.gloss_loading
+            && self.gloss_error.is_none()
+            && self.gloss_items.is_empty()
+            && self.gloss_clauses.is_empty()
+        {
+            return;
+        }
 
-        ui.column().w_fill().gap(8).pt(8).children(|ui| {
-            ui.row().w_fill().items_center().children(|ui| {
-                ui.text("短句与意群拆解").text_sm().font_semibold().muted();
-                ui.spacer();
-                ui.text("点击短句离线朗读").text_sm().muted();
+        let is_dark = ui.theme().is_dark();
+        let word_count = self.gloss_items.len();
+        let clause_count = self.gloss_clauses.len();
+        let clauses = self.gloss_clauses.clone();
+        let pad: f32 = if compact { 10.0 } else { 14.0 };
+        let mut want_retry = false;
+
+        ui.column()
+            .w_fill()
+            .p(pad)
+            .gap(if compact { 8 } else { 10 })
+            .bg_muted()
+            .rounded(if compact { 10 } else { 12 })
+            .children(|ui| {
+                // Unified Card Header
+                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                    ui.text("精读拆解").text_sm().font_semibold();
+                    if self.gloss_loading {
+                        ui.text("解析中…").text_sm().muted();
+                    } else if self.gloss_error.is_some() {
+                        let danger = ui.theme().danger;
+                        ui.text("解析失败").text_sm().text_color(danger);
+                    } else {
+                        let meta = match (word_count, clause_count) {
+                            (w, c) if w > 0 && c > 0 => format!("{w} 词 · {c} 短句"),
+                            (w, 0) if w > 0 => format!("{w} 词"),
+                            (0, c) if c > 0 => format!("{c} 短句"),
+                            _ => String::new(),
+                        };
+                        if !meta.is_empty() {
+                            ui.text(meta).text_sm().muted();
+                        }
+                    }
+
+                    ui.spacer();
+
+                    if self.gloss_error.is_some() {
+                        if ui.button("重试").ghost().small().clicked() {
+                            want_retry = true;
+                        }
+                    } else if !compact {
+                        ui.text("悬停查词 · 点击发声").text_sm().muted();
+                    }
+                });
+
+                // Part 1: Word-by-word interactive gloss chips
+                if !self.gloss_items.is_empty() {
+                    ui.column()
+                        .w_fill()
+                        .px(if compact { 9 } else { 12 })
+                        .py(if compact { 7 } else { 9 })
+                        .gap(6)
+                        .bg_surface()
+                        .rounded(9)
+                        .children(|ui| {
+                            if !compact {
+                                ui.text("逐词释义").text_sm().muted();
+                            }
+                            self.render_inline_source_gloss(ui, compact);
+                        });
+                } else if self.gloss_loading {
+                    ui.text("正在流式拆解词汇与短句…").text_sm().muted();
+                }
+
+                // Part 2: Clause / short-sentence breakdown right below in the SAME card
+                if !clauses.is_empty() {
+                    ui.column().w_fill().gap(6).children(|ui| {
+                        if !compact {
+                            ui.row().w_fill().items_center().children(|ui| {
+                                ui.text("短句意群").text_sm().muted();
+                                ui.spacer();
+                                ui.text("点击短句离线朗读").text_sm().muted();
+                            });
+                        }
+
+                        for clause in &clauses {
+                            let (role_bg, role_fg) = pos_badge_colors(&clause.role, is_dark);
+                            let hover_bg = ui.theme().secondary;
+                            let (_, resp) = ui
+                                .column()
+                                .w_fill()
+                                .px(if compact { 9 } else { 11 })
+                                .py(if compact { 6 } else { 8 })
+                                .gap(3)
+                                .bg_surface()
+                                .rounded(9)
+                                .hover(|s| s.bg(hover_bg))
+                                .children_with_response(|ui| {
+                                    ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                        if !clause.role.is_empty() {
+                                            ui.row()
+                                                .px(6)
+                                                .py(1)
+                                                .bg(role_bg)
+                                                .rounded_full()
+                                                .children(|ui| {
+                                                    ui.text(&clause.role)
+                                                        .text_sm()
+                                                        .font_semibold()
+                                                        .text_color(role_fg);
+                                                });
+                                        }
+                                        ui.text(&clause.src).font_semibold();
+                                    });
+                                    ui.text(&clause.tgt).text_sm().muted();
+                                });
+                            if resp.hovered() {
+                                ui.set_cursor(CursorIcon::Pointer);
+                            }
+                            if resp.clicked() {
+                                self.speak(&clause.src);
+                            }
+                        }
+                    });
+                }
             });
 
-            for clause in &clauses {
-                let (role_bg, role_fg) = pos_badge_colors(&clause.role, is_dark);
-                let hover_bg = ui.theme().secondary;
-                let (_, resp) = ui
-                    .column()
-                    .w_fill()
-                    .px(12)
-                    .py(9)
-                    .gap(4)
-                    .bg_muted()
-                    .rounded(10)
-                    .hover(|s| s.bg(hover_bg))
-                    .children_with_response(|ui| {
-                        ui.row().w_fill().items_center().gap(8).children(|ui| {
-                            if !clause.role.is_empty() {
-                                ui.row()
-                                    .px(7)
-                                    .py(1)
-                                    .bg(role_bg)
-                                    .rounded_full()
-                                    .children(|ui| {
-                                        ui.text(&clause.role)
-                                            .text_sm()
-                                            .font_semibold()
-                                            .text_color(role_fg);
-                                    });
-                            }
-                            ui.text(&clause.src).font_semibold();
-                        });
-                        ui.text(&clause.tgt).text_sm().muted();
-                    });
-                if resp.hovered() {
-                    ui.set_cursor(CursorIcon::Pointer);
-                }
-                if resp.clicked() {
-                    self.speak(&clause.src);
-                }
-            }
-        });
+        if want_retry {
+            self.start_gloss();
+        }
     }
 
     // =========================================================================
@@ -2584,46 +2662,18 @@ impl HelioApp {
 
         ui.separator();
 
-        let inline_gloss_active = self.gloss_open
-            && !self.gloss_items.is_empty()
-            && !self.source_editing
-            && self.dict_card.is_none();
-
-        // Zone 1 (FIXED): Source Input — turns into an in-place hover-highlight gloss reader when 逐词高亮 is active!
+        // Zone 1 (FIXED): Always-editable Source Input + clean single-line Action Toolbar (never wraps!)
         ui.column()
             .w_fill()
-            .px(24)
-            .pt(16)
+            .px(hpad)
+            .pt(14)
             .pb(12)
             .gap(10)
             .children(|ui| {
-                if inline_gloss_active {
-                    ui.column()
-                        .w_fill()
-                        .min_h(80)
-                        .px(12)
-                        .py(10)
-                        .gap(8)
-                        .bg_surface()
-                        .rounded(8)
-                        .bordered()
-                        .children(|ui| {
-                            self.render_inline_source_gloss(ui, false);
-                            ui.spacer();
-                            ui.text(if self.gloss_loading {
-                                "逐词流式解析中…（已出词汇可直接悬停查看）"
-                            } else {
-                                "悬停词语悬浮释义 · 点击打开词卡发音与收藏"
-                            })
-                            .text_sm()
-                            .muted();
-                        });
-                } else {
-                    ui.textarea(&mut self.source)
-                        .multiline(3)
-                        .w_fill()
-                        .placeholder("输入或粘贴原文，或在任意应用中按 ⌥D 划词抓取…");
-                }
+                ui.textarea(&mut self.source)
+                    .multiline(3)
+                    .w_fill()
+                    .placeholder("输入或粘贴原文，或在任意应用中按 ⌥D 划词抓取…");
 
                 if self.constraints_open {
                     ui.column().w_fill().gap(6).children(|ui| {
@@ -2639,19 +2689,8 @@ impl HelioApp {
                 }
 
                 ui.row().w_fill().items_center().gap(4).children(|ui| {
-                    if inline_gloss_active {
-                        if ui
-                            .button("编辑原文")
-                            .icon(IconName::Edit)
-                            .ghost()
-                            .small()
-                            .clicked()
-                        {
-                            self.source_editing = true;
-                        }
-                    }
                     if ui
-                        .button(if narrow { "截图" } else { "截图" })
+                        .button("截图")
                         .icon(IconName::Crop)
                         .ghost()
                         .small()
@@ -2710,7 +2749,6 @@ impl HelioApp {
                         self.gloss_clauses.clear();
                         self.gloss_hover_idx = None;
                         self.gloss_open_idx = None;
-                        self.source_editing = false;
                         self.error_msg = None;
                         self.last_engine_label.clear();
                         self.status.clear();
@@ -2726,20 +2764,6 @@ impl HelioApp {
                     };
                     if c_btn.clicked() {
                         self.constraints_open = !self.constraints_open;
-                    }
-
-                    if !self.ocr_badge.is_empty() && !narrow {
-                        ui.badge(&self.ocr_badge);
-                    }
-
-                    if self.gloss_loading {
-                        ui.text("正在解析逐词高亮…").text_sm().muted();
-                    } else if self.gloss_open && self.gloss_error.is_some() {
-                        let danger = ui.theme().danger;
-                        ui.text("逐词解析失败").text_sm().text_color(danger);
-                        if ui.button("重试逐词").ghost().small().clicked() {
-                            self.start_gloss();
-                        }
                     }
 
                     ui.spacer();
@@ -2761,10 +2785,10 @@ impl HelioApp {
 
         ui.separator();
 
-        // Zone 2 (ONLY THIS SCROLLS): Pure, unobstructed Editorial Translation Reading Canvas
+        // Zone 2 (ONLY THIS SCROLLS): Editorial Translation + Unified "精读拆解" (逐词 + 短句)
         ui.scroll()
             .fill()
-            .px(24)
+            .px(hpad)
             .pt(18)
             .pb(22)
             .gap(14)
@@ -2781,6 +2805,9 @@ impl HelioApp {
                             ui.text(&self.status).text_sm().muted().truncate();
                         } else if !self.last_engine_label.is_empty() && self.dict_card.is_none() {
                             ui.badge(&self.last_engine_label);
+                        }
+                        if !self.ocr_badge.is_empty() && !narrow {
+                            ui.badge(&self.ocr_badge);
                         }
                         ui.spacer();
                         if !self.result.trim().is_empty() {
@@ -2813,8 +2840,8 @@ impl HelioApp {
                 // Hero Editorial Translation / Dictionary Card
                 self.render_hero_translation(ui);
 
-                // Clean 2~5 item structural clause / short-sentence breakdown (when 逐词精读 is active)
-                self.render_clause_breakdown(ui);
+                // Unified Study Card: Word-by-Word Interactive Gloss + Clause Breakdown in ONE block
+                self.render_unified_study_section(ui, false);
             });
 
         ui.separator();
@@ -2829,11 +2856,11 @@ impl HelioApp {
             .children(|ui| {
                 if self.dict_card.is_none() {
                     let g_label = if narrow {
-                        if self.gloss_open { "关闭逐词" } else { "逐词" }
+                        if self.gloss_open { "收起拆解" } else { "精读" }
                     } else if self.gloss_open {
-                        "关闭逐词高亮"
+                        "收起精读拆解"
                     } else {
-                        "原文逐词高亮"
+                        "精读拆解（逐词·短句）"
                     };
                     let g_btn = if self.gloss_open {
                         ui.button(g_label).primary().small().loading(self.gloss_loading)
@@ -2842,7 +2869,6 @@ impl HelioApp {
                     };
                     if g_btn.clicked() {
                         self.gloss_open = !self.gloss_open;
-                        self.source_editing = false;
                         if self.gloss_open {
                             self.start_gloss();
                         }
@@ -3834,7 +3860,6 @@ impl HelioApp {
 
         if let Some(word) = load_word {
             self.source = word;
-            self.source_editing = false;
             self.start_translation();
         }
     }
@@ -4993,7 +5018,7 @@ impl HelioApp {
             // Single subtle divider separating tinted header from clean floating white body
             ui.separator();
 
-            // Main content area: inset tonal source pill + crisp hero translation (ZERO extra lines!)
+            // Main content area: clean source pill -> hero translation -> unified 精读拆解 (逐词 + 短句)
             ui.scroll()
                 .fill()
                 .px(16)
@@ -5001,22 +5026,9 @@ impl HelioApp {
                 .pb(6)
                 .gap(10)
                 .children(|ui| {
-                    let inline_compact_gloss = self.gloss_open
-                        && !self.gloss_items.is_empty()
-                        && self.dict_card.is_none();
                     let preview = self.source.trim().replace('\n', " ");
 
-                    if inline_compact_gloss {
-                        ui.column()
-                            .w_fill()
-                            .px(10)
-                            .py(8)
-                            .bg_muted()
-                            .rounded(9)
-                            .children(|ui| {
-                                self.render_inline_source_gloss(ui, true);
-                            });
-                    } else if !preview.is_empty() {
+                    if !preview.is_empty() {
                         ui.row()
                             .w_fill()
                             .pl(10)
@@ -5044,21 +5056,8 @@ impl HelioApp {
                     }
 
                     ui.column().w_fill().px(2).gap(10).children(|ui| {
-                        if self.gloss_open && self.dict_card.is_none() {
-                            if self.gloss_loading {
-                                ui.text("正在解析逐词高亮…").text_sm().muted();
-                            } else if self.gloss_error.is_some() {
-                                let danger = ui.theme().danger;
-                                ui.row().w_fill().items_center().gap(6).children(|ui| {
-                                    ui.text("逐词解析失败").text_sm().text_color(danger);
-                                    ui.spacer();
-                                    if ui.button("重试逐词").ghost().small().clicked() {
-                                        self.start_gloss();
-                                    }
-                                });
-                            }
-                        }
                         self.render_hero_translation(ui);
+                        self.render_unified_study_section(ui, true);
                     });
                 });
 
@@ -5200,12 +5199,10 @@ impl HelioApp {
             self.enter_editorial();
             self.rail_page = RailPage::Settings;
         }
-        // Esc: hide Compact floating popover to background immediately (or exit editing/constraints)
+        // Esc: hide Compact floating popover to background immediately (or close constraints)
         if ui.shortcut_pressed(Shortcut::new(Key::Escape)) {
             if self.display_mode == DisplayMode::Compact && self.hide_on_close {
                 macos::hide_windows_to_background();
-            } else if self.source_editing {
-                self.source_editing = false;
             } else if self.constraints_open {
                 self.constraints_open = false;
             }

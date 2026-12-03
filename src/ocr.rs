@@ -24,6 +24,22 @@ pub fn system_ocr_label() -> &'static str {
     }
 }
 
+/// Short badge label for inline OCR chips (e.g. `Live Text · 192ms`).
+pub fn system_ocr_short_label() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "Live Text"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "WinRT OCR"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "Tesseract"
+    }
+}
+
 /// Output of a native offline OCR pass.
 pub enum NativeOcrOutcome {
     /// Positioned blocks from Apple Vision fallback.
