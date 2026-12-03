@@ -862,7 +862,7 @@ final class PillBadgeView: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
 
-    func update(text: String, origin: CGPoint, maxRight: CGFloat) {
+    func update(text: String, origin: CGPoint, maxRight: CGFloat, animated: Bool = false) {
         if text != lastText {
             lastText = text
             label.stringValue = text
@@ -873,7 +873,16 @@ final class PillBadgeView: NSView {
             frame.size = CGSize(width: w, height: h)
         }
         let clampedX = min(max(8, origin.x), max(8, maxRight - frame.width - 8))
-        frame.origin = CGPoint(x: clampedX, y: origin.y)
+        let targetOrigin = CGPoint(x: clampedX, y: origin.y)
+        if animated && !isHidden {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.18
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                self.animator().frame.origin = targetOrigin
+            }
+        } else {
+            frame.origin = targetOrigin
+        }
         isHidden = false
     }
 }
@@ -1040,17 +1049,21 @@ final class SnapBackdropView: NSView {
         let skyBlue = NSColor(srgbRed: 56/255, green: 146/255, blue: 240/255, alpha: 1.0).cgColor
 
         for l in [dimTop, dimBottom, dimLeft, dimRight] {
-            l.backgroundColor = dimColor
+            l.backgroundColor = NSColor.clear.cgColor
             root.addSublayer(l)
         }
         boxLayer.borderColor = skyBlue
         boxLayer.borderWidth = 2.5
-        boxLayer.cornerRadius = 5.0
-        boxLayer.backgroundColor = NSColor(srgbRed: 56/255, green: 146/255, blue: 240/255, alpha: 0.06).cgColor
+        boxLayer.cornerRadius = 6.0
+        boxLayer.backgroundColor = NSColor(srgbRed: 56/255, green: 146/255, blue: 240/255, alpha: 0.10).cgColor
+        boxLayer.shadowColor = skyBlue
+        boxLayer.shadowRadius = 8.0
+        boxLayer.shadowOpacity = 0.28
+        boxLayer.shadowOffset = .zero
         boxLayer.isHidden = true
         root.addSublayer(boxLayer)
 
-        setCutout(nil, dimAlpha: 0.28, borderWidth: 2.5, cornerRadius: 5.0, fillAlpha: 0.06, duration: 0)
+        setCutout(nil, dimAlpha: 0.0, borderWidth: 2.5, cornerRadius: 6.0, fillAlpha: 0.10, duration: 0)
     }
 
     func setCutout(
@@ -1066,7 +1079,10 @@ final class SnapBackdropView: NSView {
 
         let w = bounds.width
         let h = bounds.height
-        let dimColor = NSColor(calibratedWhite: 0.0, alpha: dimAlpha).cgColor
+        let showDim = dimAlpha > 0.001
+        let dimColor = showDim
+            ? NSColor(calibratedWhite: 0.0, alpha: dimAlpha).cgColor
+            : NSColor.clear.cgColor
         let fillColor = fillAlpha > 0
             ? NSColor(srgbRed: 56/255, green: 146/255, blue: 240/255, alpha: fillAlpha).cgColor
             : NSColor.clear.cgColor
@@ -1076,9 +1092,13 @@ final class SnapBackdropView: NSView {
             CATransaction.setDisableActions(true)
         } else {
             CATransaction.setAnimationDuration(duration)
-            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0))
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0))
         }
 
+        dimTop.isHidden = !showDim
+        dimBottom.isHidden = !showDim
+        dimLeft.isHidden = !showDim
+        dimRight.isHidden = !showDim
         dimTop.backgroundColor = dimColor
         dimBottom.backgroundColor = dimColor
         dimLeft.backgroundColor = dimColor
@@ -1090,21 +1110,26 @@ final class SnapBackdropView: NSView {
             let x2 = max(x1, min(w, r.maxX))
             let y2 = max(y1, min(h, r.maxY))
 
-            dimTop.frame = CGRect(x: 0, y: 0, width: w, height: y1)
-            dimBottom.frame = CGRect(x: 0, y: y2, width: w, height: max(0, h - y2))
-            dimLeft.frame = CGRect(x: 0, y: y1, width: x1, height: max(0, y2 - y1))
-            dimRight.frame = CGRect(x: x2, y: y1, width: max(0, w - x2), height: max(0, y2 - y1))
+            if showDim {
+                dimTop.frame = CGRect(x: 0, y: 0, width: w, height: y1)
+                dimBottom.frame = CGRect(x: 0, y: y2, width: w, height: max(0, h - y2))
+                dimLeft.frame = CGRect(x: 0, y: y1, width: x1, height: max(0, y2 - y1))
+                dimRight.frame = CGRect(x: x2, y: y1, width: max(0, w - x2), height: max(0, y2 - y1))
+            }
 
             boxLayer.isHidden = false
             boxLayer.borderWidth = borderWidth
             boxLayer.cornerRadius = cornerRadius
             boxLayer.backgroundColor = fillColor
+            boxLayer.shadowOpacity = showDim ? 0.0 : 0.28
             boxLayer.frame = CGRect(x: x1 - 1, y: y1 - 1, width: (x2 - x1) + 2, height: (y2 - y1) + 2)
         } else {
-            dimTop.frame = CGRect(x: 0, y: 0, width: w, height: h)
-            dimBottom.frame = CGRect(x: 0, y: h, width: w, height: 0)
-            dimLeft.frame = CGRect(x: 0, y: 0, width: 0, height: 0)
-            dimRight.frame = CGRect(x: w, y: 0, width: 0, height: 0)
+            if showDim {
+                dimTop.frame = CGRect(x: 0, y: 0, width: w, height: h)
+                dimBottom.frame = CGRect(x: 0, y: h, width: w, height: 0)
+                dimLeft.frame = CGRect(x: 0, y: 0, width: 0, height: 0)
+                dimRight.frame = CGRect(x: w, y: 0, width: 0, height: 0)
+            }
             boxLayer.isHidden = true
         }
         CATransaction.commit()
@@ -1225,18 +1250,18 @@ final class CaptureOverlayView: NSView {
             bannerBadge?.isHidden = true
             backdropView?.setCutout(
                 sel,
-                dimAlpha: 0.42,
+                dimAlpha: 0.38,
                 borderWidth: 2.0,
                 cornerRadius: 0.0,
                 fillAlpha: 0.0,
-                duration: 0 // 0ms instant cursor-locked tracking during drag/resize/move
+                duration: animated ? 0.14 : 0.0 // 0ms instant cursor-lock during drag; gentle fade-in on click-lock
             )
             let sf = scaleFactor()
             let pw = Int((Double(sel.width) * sf).rounded())
             let ph = Int((Double(sel.height) * sf).rounded())
             let dimText = "\(pw) × \(ph) px"
             let pillY = sel.minY >= 34 ? (sel.minY - 30) : (sel.minY + 8)
-            snapBadge?.update(text: dimText, origin: CGPoint(x: sel.minX, y: pillY), maxRight: bounds.width)
+            snapBadge?.update(text: dimText, origin: CGPoint(x: sel.minX, y: pillY), maxRight: bounds.width, animated: false)
             hasDisplayedSnap = false
             return
         }
@@ -1245,14 +1270,15 @@ final class CaptureOverlayView: NSView {
 
         if mouseInside, let snap = currentSnappedLocal() {
             let sr = snap.rect
-            let dur: CFTimeInterval = (animated && hasDisplayedSnap) ? 0.075 : 0.0
+            let shouldGlide = animated && hasDisplayedSnap
+            // Calm, silky 180ms ease-out glide with NO full-screen gray dim mask (zero visual strobe!)
             backdropView?.setCutout(
                 sr,
-                dimAlpha: 0.28,
+                dimAlpha: 0.0,
                 borderWidth: 2.5,
-                cornerRadius: 5.0,
-                fillAlpha: 0.06,
-                duration: dur
+                cornerRadius: 6.0,
+                fillAlpha: 0.10,
+                duration: shouldGlide ? 0.18 : 0.0
             )
 
             let sf = scaleFactor()
@@ -1262,7 +1288,7 @@ final class CaptureOverlayView: NSView {
                 ? "\(snap.layer.label) · \(pw) × \(ph) px · 单击选中 · 滚轮/Tab 切层"
                 : "\(snap.layer.label) · \(pw) × \(ph) px · 单击选中 / 拖拽框选"
             let pillY = sr.minY >= 34 ? (sr.minY - 30) : (sr.minY + 8)
-            snapBadge?.update(text: layerTag, origin: CGPoint(x: sr.minX, y: pillY), maxRight: bounds.width)
+            snapBadge?.update(text: layerTag, origin: CGPoint(x: sr.minX, y: pillY), maxRight: bounds.width, animated: shouldGlide)
 
             let hadCrosshair = !hasDisplayedSnap
             hasDisplayedSnap = true
@@ -1272,10 +1298,10 @@ final class CaptureOverlayView: NSView {
         } else {
             backdropView?.setCutout(
                 nil,
-                dimAlpha: 0.28,
+                dimAlpha: 0.0,
                 borderWidth: 2.5,
-                cornerRadius: 5.0,
-                fillAlpha: 0.06,
+                cornerRadius: 6.0,
+                fillAlpha: 0.10,
                 duration: 0
             )
             snapBadge?.isHidden = true
@@ -1672,7 +1698,7 @@ final class CaptureOverlayView: NSView {
                     selection = snapped
                     let (_, btns) = computeToolbarLayout(for: snapped)
                     toolbarButtons = btns
-                    syncBackdropAndBadges(animated: false)
+                    syncBackdropAndBadges(animated: true)
                     NSCursor.crosshair.set()
                     needsDisplay = true
                     return
