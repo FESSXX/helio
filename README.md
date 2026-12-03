@@ -5,7 +5,7 @@
 <h1 align="center">Helio</h1>
 
 <p align="center">
-  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="ROADMAP.md">Roadmap</a>
 </p>
 
 Lightweight native macOS **selection, screenshot OCR, and document translator** written in pure **Rust** with [CPUI](https://crates.io/crates/cpui) and a tiny native Swift helper (`Apple Vision` + `PDFKit`). Supports **Bilibili Index-Translate** (default free endpoint), **Zhipu BigModel Free** (`glm-4.7-flash`), and **any OpenAI-compatible API**.
