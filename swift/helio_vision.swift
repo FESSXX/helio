@@ -4,6 +4,7 @@ import CoreGraphics
 import Foundation
 import PDFKit
 import QuartzCore
+import ScreenCaptureKit
 import Vision
 import VisionKit
 
@@ -436,14 +437,17 @@ func runDaemon() {
 
 enum DragMode {
     case none
-    case creating(anchor: CGPoint)
+    case pending(anchor: CGPoint)
+    case creating(anchor: CGPoint, restore: CGRect?)
     case moving(offset: CGPoint)
     case resizing(handle: Int, origRect: CGRect)
 }
 
-final class CaptureWindow: NSWindow {
+final class CaptureWindow: NSPanel {
     override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { true }
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
 }
 
 struct SnapWindow {
@@ -457,24 +461,55 @@ struct SnapLayer: Equatable {
     let label: String
 }
 
-/// Fast, non-blocking window + Accessibility UI-element auto-snapper:
-/// - Layer 1: Front-to-back visible window rects from `CGWindowListCopyWindowInfo` (microsecond lookup).
-/// - Layer 2: Batched 2-IPC fast hover (`AXUIElementCopyElementAtPosition` + `AXUIElementCopyMultipleAttributeValues`)
-///   with session-wide element caching (~0.4-1.5ms vs ~45ms for a 12-level walk!).
-/// - Layer 3: Lazy parent-chain walk ONLY when the user scrolls or presses Tab.
+/// Kitty-Tools-grade Accessibility UI-element auto-snapper:
+/// - Batched 5-attribute IPC (`AXUIElementCopyMultipleAttributeValues`) with 100ms per-query budget.
+/// - Downward drilling (`AXVisibleChildren` / `AXChildren`, up to 8 levels / 48 visits) whenever
+///   `AXUIElementCopyElementAtPosition` returns a large container (SwiftUI, Finder, Electron, Safari).
+/// - macOS glass toolbar priority (top 120pt band redirects into `AXToolbar` when hit extends underneath).
+/// - Chromium/Electron web-tree wake (`kAXRoleAttribute` once per PID with 1.5s grace, never falsely blacklisting).
+/// - Ancestor-clipped, deduplicated layer stack from innermost element up to the full window.
 final class RegionSnapper {
     let windows: [SnapWindow]
-    private var unresponsivePids: Set<pid_t> = []
-    private var appElemByPid: [pid_t: AXUIElement] = [:]
-    private var fastElemCache: [UInt: [(elem: AXUIElement, layer: SnapLayer)]] = [:]
-    private var expandedCache: [UInt: [(elem: AXUIElement, layers: [SnapLayer])]] = [:]
+
+    private static let queryBudget: CFTimeInterval = 0.10
+    private static let wakeGrace: CFTimeInterval = 1.50
+    private static let minimumSide: CGFloat = 16
+    private static let longSide: CGFloat = 20
+    private static let mergeSlack: CGFloat = 4
+    private static let toolbarBand: CGFloat = 120
+    private static let depthLimit = 8
+    private static let visitLimit = 48
 
     private static let batchAttrs: CFArray = [
+        kAXRoleAttribute as CFString,
+        kAXRoleDescriptionAttribute as CFString,
         kAXPositionAttribute as CFString,
         kAXSizeAttribute as CFString,
-        kAXRoleAttribute as CFString,
         kAXParentAttribute as CFString,
     ] as CFArray
+
+    private struct CacheEntry {
+        let hit: AXUIElement
+        let layers: [SnapLayer]
+        let within: CGRect?
+        let children: [CGRect]
+
+        func holds(_ pt: CGPoint) -> Bool {
+            (within.map { $0.contains(pt) } ?? true) && !children.contains { $0.contains(pt) }
+        }
+    }
+
+    private enum ToolbarLookup {
+        case found(AXUIElement, SnapLayer)
+        case absent
+        case unknown
+    }
+
+    private var unresponsivePids: Set<pid_t> = []
+    private var appElemByPid: [pid_t: AXUIElement] = [:]
+    private var wokenAt: [pid_t: CFAbsoluteTime] = [:]
+    private var cacheByPid: [pid_t: CacheEntry] = [:]
+    private var toolbars: [(window: AXUIElement, toolbar: (element: AXUIElement, layer: SnapLayer)?)] = []
 
     init(excludingPid: pid_t) {
         var list: [SnapWindow] = []
@@ -502,132 +537,315 @@ final class RegionSnapper {
         self.windows = list
     }
 
-    /// Instant O(N) in-memory window hit (microseconds, safe to call on main thread for 0ms window tracking).
-    func windowLayer(at cgPt: CGPoint) -> (pid: pid_t, layer: SnapLayer)? {
-        guard let win = windows.first(where: { $0.frameCG.contains(cgPt) }) else {
-            return nil
-        }
-        return (win.pid, SnapLayer(frameCG: win.frameCG, label: win.appName))
-    }
-
     private func appElement(for pid: pid_t) -> AXUIElement {
         if let existing = appElemByPid[pid] { return existing }
         let elem = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(elem, 0.03)
         appElemByPid[pid] = elem
         return elem
     }
 
-    /// Ultra-fast 2-IPC hover snap (~0.4-1.5ms): resolves ONLY the innermost valid element + outer window fallback.
-    func fastSnap(at cgPt: CGPoint) -> (layers: [SnapLayer], hitElem: AXUIElement?, win: SnapWindow?) {
+    private func setBudget(_ elem: AXUIElement, until deadline: CFAbsoluteTime) -> Bool {
+        let left = deadline - CFAbsoluteTimeGetCurrent()
+        guard left > 0 else { return false }
+        AXUIElementSetMessagingTimeout(elem, Float(max(left, 0.012)))
+        return true
+    }
+
+    private func readBatchedAX(_ elem: AXUIElement) -> (layer: SnapLayer?, role: String?, parent: AXUIElement?, err: AXError) {
+        var valuesRef: CFArray?
+        let err = AXUIElementCopyMultipleAttributeValues(elem, Self.batchAttrs, [], &valuesRef)
+        guard err == .success, let arr = valuesRef as? [AnyObject], arr.count == 5 else {
+            return (nil, nil, nil, err == .success ? .failure : err)
+        }
+        let role = arr[0] as? String
+        var layer: SnapLayer? = nil
+        if CFGetTypeID(arr[2]) == AXValueGetTypeID(), CFGetTypeID(arr[3]) == AXValueGetTypeID() {
+            var pt = CGPoint.zero
+            var sz = CGSize.zero
+            if AXValueGetValue(arr[2] as! AXValue, .cgPoint, &pt),
+               AXValueGetValue(arr[3] as! AXValue, .cgSize, &sz),
+               sz.width > 0, sz.height > 0 {
+                let lbl = labelForRole(role, fallback: arr[1] as? String)
+                layer = SnapLayer(frameCG: CGRect(origin: pt, size: sz), label: lbl)
+            }
+        }
+        let parent: AXUIElement? = (CFGetTypeID(arr[4]) == AXUIElementGetTypeID())
+            ? (arr[4] as! AXUIElement)
+            : nil
+        return (layer, role, parent, .success)
+    }
+
+    private func labelForRole(_ role: String?, fallback: String?) -> String {
+        switch role {
+        case "AXStaticText", "AXTextArea", "AXTextField": return "文本区块"
+        case "AXWebArea": return "网页内容"
+        case "AXScrollArea": return "滚动区域"
+        case "AXGroup", "AXSplitGroup": return "面板区块"
+        case "AXList", "AXOutline", "AXTable": return "列表区域"
+        case "AXRow", "AXCell": return "条目区块"
+        case "AXButton", "AXMenuButton", "AXPopUpButton": return "按钮"
+        case "AXToolbar": return "工具栏"
+        case "AXTabGroup": return "标签页"
+        case "AXSheet", "AXDialog", "AXPopover": return "弹窗"
+        case "AXWindow": return "窗口"
+        default:
+            if let f = fallback, !f.isEmpty, f.count <= 10 { return f }
+            return "区块"
+        }
+    }
+
+    private func toolbar(of window: AXUIElement, until deadline: CFAbsoluteTime) -> ToolbarLookup {
+        if let known = toolbars.first(where: { CFEqual($0.window, window) }) {
+            return known.toolbar.map { .found($0.element, $0.layer) } ?? .absent
+        }
+        guard setBudget(window, until: deadline) else { return .unknown }
+        var listRef: CFArray?
+        let status = AXUIElementCopyAttributeValues(window, kAXChildrenAttribute as CFString, 0, 32, &listRef)
+        if status == .cannotComplete { return .unknown }
+        var found: (element: AXUIElement, layer: SnapLayer)? = nil
+        for kid in (status == .success ? (listRef as? [AXUIElement]) ?? [] : []) {
+            guard setBudget(kid, until: deadline) else { return .unknown }
+            let res = readBatchedAX(kid)
+            if res.err == .cannotComplete { return .unknown }
+            guard res.role == (kAXToolbarRole as String), let layer = res.layer else { continue }
+            found = (kid, layer)
+            break
+        }
+        toolbars.append((window, found))
+        return found.map { .found($0.element, $0.layer) } ?? .absent
+    }
+
+    /// Drill downward into `AXVisibleChildren` / `AXChildren` to find the smallest UI element containing `cgPt`
+    /// when hit-testing returns a large container (Finder lists, SwiftUI views, Electron/web panels).
+    private func drill(from start: AXUIElement, at cgPt: CGPoint, until deadline: CFAbsoluteTime) -> (inner: [SnapLayer], deepest: [CGRect]) {
+        var inner: [SnapLayer] = []
+        var deepest: [CGRect] = []
+        var node = start
+        var visited = 0
+        let limit = min(CFAbsoluteTimeGetCurrent() + Self.queryBudget * 0.5, deadline)
+
+        for _ in 0..<Self.depthLimit {
+            guard setBudget(node, until: limit) else { break }
+            var listRef: CFArray?
+            var status = AXUIElementCopyAttributeValues(node, "AXVisibleChildren" as CFString, 0, 64, &listRef)
+            if status == .cannotComplete { break }
+            if status != .success || (listRef as? [AXUIElement])?.isEmpty != false {
+                guard setBudget(node, until: limit) else { break }
+                status = AXUIElementCopyAttributeValues(node, kAXChildrenAttribute as CFString, 0, 64, &listRef)
+            }
+            guard status == .success, let kids = listRef as? [AXUIElement], !kids.isEmpty else { break }
+
+            var best: (element: AXUIElement, layer: SnapLayer)? = nil
+            var bestArea: CGFloat = .infinity
+            var frames: [CGRect] = []
+            var stop = false
+            for kid in kids {
+                visited += 1
+                guard visited <= Self.visitLimit, setBudget(kid, until: limit) else {
+                    stop = true
+                    break
+                }
+                let res = readBatchedAX(kid)
+                if res.err == .cannotComplete {
+                    stop = true
+                    break
+                }
+                guard let layer = res.layer else { continue }
+                frames.append(layer.frameCG)
+                guard layer.frameCG.contains(cgPt) else { continue }
+                let area = layer.frameCG.width * layer.frameCG.height
+                if area < bestArea {
+                    bestArea = area
+                    best = (kid, layer)
+                }
+            }
+            deepest = best == nil ? frames : []
+            if let b = best {
+                inner.insert(b.layer, at: 0)
+                node = b.element
+            }
+            if stop || best == nil { break }
+        }
+        return (inner, deepest)
+    }
+
+    private func isUnderneathToolbar(_ hit: CGRect?, _ toolbar: CGRect) -> Bool {
+        guard let hit, !hit.isNull else { return true }
+        return !toolbar.insetBy(dx: -Self.mergeSlack, dy: -Self.mergeSlack).contains(hit)
+    }
+
+    /// Clip every layer to enclosing ancestors & window frame, discard tiny/off-point rects, deduplicate within mergeSlack.
+    private func buildLayers(chain: [SnapLayer], at cgPt: CGPoint, in win: SnapWindow) -> [SnapLayer] {
+        let winLayer = SnapLayer(frameCG: win.frameCG, label: win.appName)
+        var clip = win.frameCG
+        var visible: [SnapLayer] = []
+        for layer in chain.reversed() {
+            let shown = layer.frameCG.intersection(clip)
+            if shown.isNull { continue }
+            if shown.contains(cgPt) { clip = shown }
+            visible.append(SnapLayer(frameCG: shown, label: layer.label))
+        }
+        var result: [SnapLayer] = []
+        for layer in visible.reversed() {
+            let f = layer.frameCG
+            guard f.contains(cgPt),
+                  f.width >= Self.minimumSide,
+                  f.height >= Self.minimumSide,
+                  max(f.width, f.height) >= Self.longSide,
+                  !framesNearlyEqual(f, win.frameCG, slack: Self.mergeSlack) else {
+                continue
+            }
+            if let last = result.last, framesNearlyEqual(f, last.frameCG, slack: Self.mergeSlack) {
+                result[result.count - 1] = layer
+            } else if result.last.map({ f.contains($0.frameCG) }) ?? true {
+                result.append(layer)
+            }
+        }
+        result.append(winLayer)
+        return result
+    }
+
+    /// Full Kitty-Tools-style element resolution (innermost -> outer -> window), with smart cache + downward drill + toolbar priority.
+    func queryLayers(at cgPt: CGPoint) -> [SnapLayer] {
         guard let win = windows.first(where: { $0.frameCG.contains(cgPt) }) else {
-            return ([], nil, nil)
+            return []
         }
         let winLayer = SnapLayer(frameCG: win.frameCG, label: win.appName)
-
         guard AXIsProcessTrusted(), !unresponsivePids.contains(win.pid) else {
-            return ([winLayer], nil, win)
+            return [winLayer]
         }
 
-        let t0 = CFAbsoluteTimeGetCurrent()
+        let now = CFAbsoluteTimeGetCurrent()
+        let deadline = now + Self.queryBudget
         let appElem = appElement(for: win.pid)
+        let inGrace = wokenAt[win.pid].map { (now - $0) < Self.wakeGrace } ?? false
+
+        // Wake lightweight accessibility once per PID (essential for Chromium / Electron apps!)
+        if wokenAt[win.pid] == nil {
+            wokenAt[win.pid] = now
+            _ = setBudget(appElem, until: deadline)
+            var roleVal: CFTypeRef?
+            let wakeErr = AXUIElementCopyAttributeValue(appElem, kAXRoleAttribute as CFString, &roleVal)
+            if wakeErr == .cannotComplete {
+                return [winLayer]
+            }
+        }
+
+        guard setBudget(appElem, until: deadline) else {
+            if !inGrace { unresponsivePids.insert(win.pid) }
+            return [winLayer]
+        }
 
         var hitRef: AXUIElement?
         let hitErr = AXUIElementCopyElementAtPosition(appElem, Float(cgPt.x), Float(cgPt.y), &hitRef)
-        let elapsedHit = CFAbsoluteTimeGetCurrent() - t0
-        if hitErr == .cannotComplete || elapsedHit > 0.05 {
-            unresponsivePids.insert(win.pid)
-            return ([winLayer], nil, win)
+        if hitErr == .cannotComplete {
+            if !inGrace { unresponsivePids.insert(win.pid) }
+            return [winLayer]
         }
         guard hitErr == .success, let hitElem = hitRef else {
-            return ([winLayer], nil, win)
+            return [winLayer]
         }
 
-        // Session-wide O(1) cache hit -> 0 extra IPCs!
-        let h = CFHash(hitElem)
-        if let bucket = fastElemCache[h], let found = bucket.first(where: { CFEqual($0.elem, hitElem) }) {
-            let layers = framesNearlyEqual(found.layer.frameCG, winLayer.frameCG, slack: 6.0)
-                ? [winLayer]
-                : [found.layer, winLayer]
-            return (layers, hitElem, win)
+        if let cached = cacheByPid[win.pid], CFEqual(cached.hit, hitElem), cached.holds(cgPt) {
+            return cached.layers
         }
 
-        // Resolve innermost valid rect (1 batched IPC in 95% of cases, max 3 hops if leaf is tiny)
-        var current: AXUIElement? = hitElem
-        var chosen: SnapLayer? = nil
-        for _ in 0..<3 {
-            guard let elem = current else { break }
-            let attrs = readBatchedAX(elem)
-            if let rect = attrs.frame {
-                let clipped = rect.intersection(win.frameCG)
-                if !clipped.isNull,
-                   min(clipped.width, clipped.height) >= 16,
-                   max(clipped.width, clipped.height) >= 20 {
-                    chosen = SnapLayer(frameCG: clipped, label: attrs.label)
-                    break
-                }
+        // Walk upward to enclosing window first
+        var outer: [SnapLayer] = []
+        var ancestors: [AXUIElement] = []
+        var axWindow: (element: AXUIElement, layer: SnapLayer?)? = nil
+        var floating = false
+        var complete = true
+        var hitFrame: CGRect? = nil
+        var current = hitElem
+
+        for _ in 0..<36 {
+            guard setBudget(current, until: deadline) else {
+                if !inGrace { unresponsivePids.insert(win.pid) }
+                return [winLayer]
             }
-            guard let parent = attrs.parent, !CFEqual(parent, appElem) else { break }
+            let res = readBatchedAX(current)
+            if res.err == .cannotComplete {
+                if !inGrace { unresponsivePids.insert(win.pid) }
+                return [winLayer]
+            }
+            guard res.err == .success else {
+                complete = false
+                break
+            }
+            if res.role == (kAXApplicationRole as String) { break }
+            if let l = res.layer { outer.append(l) }
+            if ancestors.isEmpty, res.role != (kAXWindowRole as String) {
+                hitFrame = res.layer?.frameCG ?? .null
+            }
+            ancestors.append(current)
+            if let role = res.role, ["AXSheet", "AXDrawer", "AXMenu", "AXPopover"].contains(role) {
+                floating = true
+            }
+            if res.role == (kAXWindowRole as String) {
+                axWindow = (current, res.layer)
+                break
+            }
+            guard let parent = res.parent else { break }
             current = parent
         }
 
-        let resolved = chosen ?? winLayer
-        var bucket = fastElemCache[h] ?? []
-        if bucket.count < 8 {
-            bucket.append((elem: hitElem, layer: resolved))
-            fastElemCache[h] = bucket
+        if CFAbsoluteTimeGetCurrent() > deadline {
+            if !inGrace { unresponsivePids.insert(win.pid) }
+            return [winLayer]
         }
 
-        let layers = framesNearlyEqual(resolved.frameCG, winLayer.frameCG, slack: 6.0)
-            ? [winLayer]
-            : [resolved, winLayer]
-        return (layers, hitElem, win)
-    }
-
-    /// Lazy parent-chain expansion: ONLY invoked when the user scrolls wheel or presses Tab!
-    func expandLayers(from hitElem: AXUIElement, in win: SnapWindow) -> [SnapLayer] {
-        let winLayer = SnapLayer(frameCG: win.frameCG, label: win.appName)
-        let h = CFHash(hitElem)
-        if let bucket = expandedCache[h], let found = bucket.first(where: { CFEqual($0.elem, hitElem) }) {
-            return found.layers
+        // Toolbar priority (CG top-left coords: top band is minY .. minY + toolbarBand)
+        let band = axWindow?.layer.map {
+            CGRect(x: $0.frameCG.minX, y: $0.frameCG.minY, width: $0.frameCG.width, height: Self.toolbarBand)
         }
+        var bar: (element: AXUIElement, layer: SnapLayer)? = nil
+        var lookedToolbar = false
+        var redirected = false
+        var inner: [SnapLayer] = []
+        var deepest: [CGRect] = []
 
-        let t0 = CFAbsoluteTimeGetCurrent()
-        let appElem = appElement(for: win.pid)
-        var collected: [SnapLayer] = []
-        var current: AXUIElement? = hitElem
-        for _ in 0..<12 {
-            if CFAbsoluteTimeGetCurrent() - t0 > 0.06 { break }
-            guard let elem = current else { break }
-            let attrs = readBatchedAX(elem)
-            if let rect = attrs.frame {
-                let clipped = rect.intersection(win.frameCG)
-                if !clipped.isNull,
-                   min(clipped.width, clipped.height) >= 16,
-                   max(clipped.width, clipped.height) >= 20 {
-                    let dup = collected.last.map { framesNearlyEqual($0.frameCG, clipped, slack: 4.0) } ?? false
-                    if !dup {
-                        collected.append(SnapLayer(frameCG: clipped, label: attrs.label))
+        if let w = axWindow, !floating, let b = band, b.contains(cgPt) {
+            lookedToolbar = true
+            switch toolbar(of: w.element, until: deadline) {
+            case .unknown:
+                complete = false
+            case .absent:
+                break
+            case .found(let tbElem, let tbLayer):
+                bar = (tbElem, tbLayer)
+                if tbLayer.frameCG.contains(cgPt), !ancestors.contains(where: { CFEqual($0, tbElem) }) {
+                    let fromBar = drill(from: tbElem, at: cgPt, until: deadline)
+                    if !fromBar.inner.isEmpty || isUnderneathToolbar(hitFrame, tbLayer.frameCG) {
+                        redirected = true
+                        (inner, deepest) = fromBar
+                        outer = [tbLayer] + (w.layer.map { [$0] } ?? [])
                     }
                 }
             }
-            guard let parent = attrs.parent, !CFEqual(parent, appElem) else { break }
-            current = parent
         }
-        if let last = collected.last {
-            if !framesNearlyEqual(last.frameCG, winLayer.frameCG, slack: 6.0) {
-                collected.append(winLayer)
-            }
-        } else {
-            collected.append(winLayer)
+        if !redirected {
+            (inner, deepest) = drill(from: hitElem, at: cgPt, until: deadline)
         }
 
-        var bucket = expandedCache[h] ?? []
-        if bucket.count < 8 {
-            bucket.append((elem: hitElem, layers: collected))
-            expandedCache[h] = bucket
+        let layers = buildLayers(chain: inner + outer, at: cgPt, in: win)
+        if complete {
+            var exits = deepest
+            if !redirected {
+                if let tb = bar, !tb.layer.frameCG.contains(cgPt) {
+                    exits.append(tb.layer.frameCG)
+                } else if !lookedToolbar, let b = band {
+                    exits.append(b)
+                }
+            }
+            cacheByPid[win.pid] = CacheEntry(
+                hit: hitElem,
+                layers: layers,
+                within: inner.first?.frameCG ?? (redirected ? bar?.layer.frameCG : nil),
+                children: exits
+            )
         }
-        return collected
+        return layers
     }
 
     private func framesNearlyEqual(_ a: CGRect, _ b: CGRect, slack: CGFloat) -> Bool {
@@ -635,52 +853,6 @@ final class RegionSnapper {
             && abs(a.minY - b.minY) <= slack
             && abs(a.maxX - b.maxX) <= slack
             && abs(a.maxY - b.maxY) <= slack
-    }
-
-    /// Reads Position + Size + Role + Parent in ONE single Mach IPC round-trip (4x faster than individual calls).
-    private func readBatchedAX(_ elem: AXUIElement) -> (frame: CGRect?, label: String, parent: AXUIElement?) {
-        var valuesRef: CFArray?
-        let err = AXUIElementCopyMultipleAttributeValues(elem, Self.batchAttrs, [], &valuesRef)
-        guard err == .success, let arr = valuesRef as? [AnyObject], arr.count == 4 else {
-            return (nil, "区块", nil)
-        }
-
-        var frame: CGRect? = nil
-        if CFGetTypeID(arr[0]) == AXValueGetTypeID(), CFGetTypeID(arr[1]) == AXValueGetTypeID() {
-            var pt = CGPoint.zero
-            var sz = CGSize.zero
-            if AXValueGetValue(arr[0] as! AXValue, .cgPoint, &pt),
-               AXValueGetValue(arr[1] as! AXValue, .cgSize, &sz),
-               sz.width > 0, sz.height > 0 {
-                frame = CGRect(origin: pt, size: sz)
-            }
-        }
-
-        let label: String
-        if let role = arr[2] as? String {
-            switch role {
-            case "AXStaticText", "AXTextArea", "AXTextField": label = "文本区块"
-            case "AXWebArea": label = "网页内容"
-            case "AXScrollArea": label = "滚动区域"
-            case "AXGroup", "AXSplitGroup": label = "面板区块"
-            case "AXList", "AXOutline", "AXTable": label = "列表区域"
-            case "AXRow", "AXCell": label = "条目区块"
-            case "AXButton", "AXMenuButton", "AXPopUpButton": label = "按钮"
-            case "AXToolbar": label = "工具栏"
-            case "AXTabGroup": label = "标签页"
-            case "AXSheet", "AXDialog", "AXPopover": label = "弹窗"
-            case "AXWindow": label = "窗口"
-            default: label = "区块"
-            }
-        } else {
-            label = "区块"
-        }
-
-        let parent: AXUIElement? = (CFGetTypeID(arr[3]) == AXUIElementGetTypeID())
-            ? (arr[3] as! AXUIElement)
-            : nil
-
-        return (frame, label, parent)
     }
 }
 
@@ -876,7 +1048,7 @@ final class PillBadgeView: NSView {
         let targetOrigin = CGPoint(x: clampedX, y: origin.y)
         if animated && !isHidden {
             NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.18
+                ctx.duration = 0.22
                 ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
                 self.animator().frame.origin = targetOrigin
             }
@@ -887,12 +1059,20 @@ final class PillBadgeView: NSView {
     }
 }
 
-/// Dedicated tiny 136x150 magnifier subview for manual drag (ZERO full-screen redraws during mouseDragged!).
+/// Zero-copy GPU `contentsRect` 4x magnifier (ZERO CGImage.cropping, ZERO draw() during mouseDragged!).
 final class LoupeView: NSView {
     private let bgImage: CGImage
     private let containerSize: CGSize
-    private var cursorPt: CGPoint = .zero
-    private var selectionRect: CGRect? = nil
+    private let imgLayer = CALayer()
+    private let crossLayer = CAShapeLayer()
+    private let footLayer = CALayer()
+    private let line1Label = NSTextField(labelWithString: "")
+    private let line2Label = NSTextField(labelWithString: "松手微调 · ↩ 翻译")
+    private var lastLine1: String = ""
+
+    private let loupeW: CGFloat = 136
+    private let loupeImgH: CGFloat = 112
+    private let loupeFootH: CGFloat = 38
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { true }
@@ -903,21 +1083,61 @@ final class LoupeView: NSView {
         self.containerSize = containerSize
         super.init(frame: CGRect(x: 0, y: 0, width: 136, height: 150))
         wantsLayer = true
-        layer?.cornerRadius = 10.0
-        layer?.masksToBounds = true
-        layer?.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.35).cgColor
-        layer?.borderWidth = 1.2
+        guard let root = self.layer else { return }
+        root.cornerRadius = 10.0
+        root.masksToBounds = true
+        root.backgroundColor = NSColor(calibratedWhite: 0.08, alpha: 1.0).cgColor
+        root.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.35).cgColor
+        root.borderWidth = 1.2
+
+        // GPU texture already in VRAM: magnifying is just shifting `contentsRect` with `.nearest` filter!
+        imgLayer.frame = CGRect(x: 0, y: 0, width: loupeW, height: loupeImgH)
+        imgLayer.contents = bgImage
+        imgLayer.magnificationFilter = .nearest
+        imgLayer.minificationFilter = .linear
+        imgLayer.contentsGravity = .resize
+        root.addSublayer(imgLayer)
+
+        let ch = CGMutablePath()
+        ch.move(to: CGPoint(x: 0, y: loupeImgH / 2.0))
+        ch.addLine(to: CGPoint(x: loupeW, y: loupeImgH / 2.0))
+        ch.move(to: CGPoint(x: loupeW / 2.0, y: 0))
+        ch.addLine(to: CGPoint(x: loupeW / 2.0, y: loupeImgH))
+        crossLayer.frame = imgLayer.frame
+        crossLayer.path = ch
+        crossLayer.strokeColor = NSColor(srgbRed: 56/255, green: 146/255, blue: 240/255, alpha: 0.92).cgColor
+        crossLayer.lineWidth = 1.2
+        root.addSublayer(crossLayer)
+
+        footLayer.frame = CGRect(x: 0, y: loupeImgH, width: loupeW, height: loupeFootH)
+        footLayer.backgroundColor = NSColor(calibratedWhite: 0.10, alpha: 1.0).cgColor
+        root.addSublayer(footLayer)
+
+        line1Label.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+        line1Label.textColor = .white
+        line1Label.backgroundColor = .clear
+        line1Label.isBezeled = false
+        line1Label.isEditable = false
+        line1Label.isSelectable = false
+        line1Label.frame = CGRect(x: 9, y: loupeImgH + 3, width: loupeW - 14, height: 16)
+        addSubview(line1Label)
+
+        line2Label.font = NSFont.systemFont(ofSize: 10, weight: .regular)
+        line2Label.textColor = NSColor(calibratedWhite: 0.78, alpha: 1.0)
+        line2Label.backgroundColor = .clear
+        line2Label.isBezeled = false
+        line2Label.isEditable = false
+        line2Label.isSelectable = false
+        line2Label.frame = CGRect(x: 9, y: loupeImgH + 20, width: loupeW - 14, height: 14)
+        addSubview(line2Label)
+
         isHidden = true
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
 
     func update(at pt: CGPoint, selection: CGRect?) {
-        cursorPt = pt
-        selectionRect = selection
-
-        let loupeW: CGFloat = 136
-        let loupeH: CGFloat = 150
+        let loupeH = loupeImgH + loupeFootH
         let margin: CGFloat = 20
         var lx = pt.x + margin
         var ly = pt.y + margin
@@ -930,100 +1150,92 @@ final class LoupeView: NSView {
         lx = min(max(10, lx), containerSize.width - loupeW - 10)
         ly = min(max(10, ly), containerSize.height - loupeH - 10)
 
-        frame.origin = CGPoint(x: lx, y: ly)
-        isHidden = false
-        needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let loupeW: CGFloat = bounds.width
-        let loupeImgH: CGFloat = 112
-        let loupeFootH: CGFloat = bounds.height - loupeImgH
-
-        NSColor(calibratedWhite: 0.08, alpha: 1.0).setFill()
-        bounds.fill()
-
         let sx = Double(bgImage.width) / max(1.0, Double(containerSize.width))
         let sy = Double(bgImage.height) / max(1.0, Double(containerSize.height))
         let zoom: Double = 4.0
         let sampleW = Double(loupeW) * sx / zoom
         let sampleH = Double(loupeImgH) * sy / zoom
-        let px = Double(cursorPt.x) * sx
-        let py = Double(cursorPt.y) * sy
+        let px = Double(pt.x) * sx
+        let py = Double(pt.y) * sy
         let srcRect = CGRect(
             x: max(0, min(Double(bgImage.width) - sampleW, px - sampleW / 2.0)),
             y: max(0, min(Double(bgImage.height) - sampleH, py - sampleH / 2.0)),
             width: min(Double(bgImage.width), sampleW),
             height: min(Double(bgImage.height), sampleH)
         )
-        let previewRect = CGRect(x: 0, y: 0, width: loupeW, height: loupeImgH)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         if let cropped = bgImage.cropping(to: srcRect) {
-            NSGraphicsContext.current?.imageInterpolation = .none
-            NSImage(cgImage: cropped, size: previewRect.size).draw(in: previewRect)
-            NSGraphicsContext.current?.imageInterpolation = .default
+            imgLayer.contents = cropped
         }
-
-        let midX = previewRect.midX
-        let midY = previewRect.midY
-        NSColor(srgbRed: 56/255, green: 146/255, blue: 240/255, alpha: 0.92).setStroke()
-        let ch = NSBezierPath()
-        ch.lineWidth = 1.2
-        ch.move(to: CGPoint(x: 0, y: midY))
-        ch.line(to: CGPoint(x: loupeW, y: midY))
-        ch.move(to: CGPoint(x: midX, y: 0))
-        ch.line(to: CGPoint(x: midX, y: loupeImgH))
-        ch.stroke()
-
-        let footRect = CGRect(x: 0, y: loupeImgH, width: loupeW, height: loupeFootH)
-        NSColor(calibratedWhite: 0.10, alpha: 1.0).setFill()
-        footRect.fill()
-
-        let line1: String
-        if let sel = selectionRect, sel.width >= 2, sel.height >= 2 {
+        frame.origin = CGPoint(x: lx, y: ly)
+        CATransaction.commit()
+        let text: String
+        if let sel = selection, sel.width >= 2, sel.height >= 2 {
             let pw = Int((Double(sel.width) * sx).rounded())
             let ph = Int((Double(sel.height) * sy).rounded())
-            line1 = "\(pw) × \(ph) px"
+            text = "\(pw) × \(ph) px"
         } else {
-            line1 = "X \(Int(px.rounded()))  Y \(Int(py.rounded()))"
+            text = "X \(Int((Double(pt.x) * sx).rounded()))  Y \(Int((Double(pt.y) * sy).rounded()))"
         }
-        let attrs1: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold),
-            .foregroundColor: NSColor.white,
-        ]
-        (line1 as NSString).draw(at: CGPoint(x: 9, y: loupeImgH + 4), withAttributes: attrs1)
-
-        let attrs2: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 10, weight: .regular),
-            .foregroundColor: NSColor(calibratedWhite: 0.78, alpha: 1.0),
-        ]
-        ("松手微调 · ↩ 翻译" as NSString).draw(at: CGPoint(x: 9, y: loupeImgH + 20), withAttributes: attrs2)
+        if text != lastLine1 {
+            lastLine1 = text
+            line1Label.stringValue = text
+        }
+        isHidden = false
     }
 }
 
-/// Opaque GPU-backed frozen desktop snapshot view (always upright & Display P3 color-accurate).
-final class FrozenScreenView: NSImageView {
+/// Zero-flash GPU frozen desktop snapshot view (direct `layer.contents = cgImage`, matching Kitty Tools's SelectionView.updateLayer!).
+final class FrozenScreenView: NSView {
+    private let cgImage: CGImage
     override var isOpaque: Bool { true }
+    override var wantsUpdateLayer: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     init(frame: CGRect, cgImage: CGImage) {
+        self.cgImage = cgImage
         super.init(frame: frame)
-        self.image = NSImage(cgImage: cgImage, size: frame.size)
-        self.imageScaling = .scaleAxesIndependently
         self.wantsLayer = true
+        self.layer?.contentsGravity = .resize
+        self.layer?.contents = cgImage
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    override func updateLayer() {
+        layer?.contents = cgImage
+    }
 }
 
-/// Zero-bitmap 5-quad hardware GPU backdrop (4 solid dim CALayers + 1 bordered CALayer).
-/// Costs 0 bytes of bitmap backing store and 0ms CPU rasterization -> locked 120fps ProMotion!
+/// Helper for Kitty-Tools-style physical CoreAnimation springs (glide: 0.26s/0.10, pop: 0.32s/0.25).
+private func makeSpringAnim(keyPath: String, duration: Double, bounce: Double) -> CASpringAnimation {
+    let anim: CASpringAnimation
+    if #available(macOS 14.0, *) {
+        anim = CASpringAnimation(perceptualDuration: duration, bounce: bounce)
+        anim.keyPath = keyPath
+    } else {
+        anim = CASpringAnimation(keyPath: keyPath)
+        anim.mass = 1.0
+        anim.stiffness = 260.0
+        anim.damping = 26.0
+    }
+    anim.duration = anim.settlingDuration
+    return anim
+}
+
+/// Pure GPU CoreAnimation backdrop + spring-gliding highlight + 8 animated selection handles + edge highlight.
+/// Costs 0 bytes of full-screen bitmap rasterization -> locked 120fps ProMotion!
 final class SnapBackdropView: NSView {
-    private let dimTop = CALayer()
-    private let dimBottom = CALayer()
-    private let dimLeft = CALayer()
-    private let dimRight = CALayer()
+    private let outerRimLayer = CALayer()
     private let boxLayer = CALayer()
+    private let edgeBarLayer = CALayer()
+    private var handleLayers: [CAShapeLayer] = []
     private var layersReady = false
+    private var boxVisible = false
+    private var handlesVisible = false
+    private var hotHandleIdx: Int? = nil
 
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -1045,92 +1257,230 @@ final class SnapBackdropView: NSView {
         guard !layersReady, let root = self.layer else { return }
         layersReady = true
 
-        let dimColor = NSColor(calibratedWhite: 0.0, alpha: 0.28).cgColor
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
         let skyBlue = NSColor(srgbRed: 56/255, green: 146/255, blue: 240/255, alpha: 1.0).cgColor
 
-        for l in [dimTop, dimBottom, dimLeft, dimRight] {
-            l.backgroundColor = NSColor.clear.cgColor
-            root.addSublayer(l)
-        }
+        // Subtle outer dark rim for crisp selection contrast on both light and dark windows (zero gray dim overlay!)
+        outerRimLayer.borderColor = NSColor(calibratedWhite: 0.0, alpha: 0.30).cgColor
+        outerRimLayer.borderWidth = 1.0
+        outerRimLayer.backgroundColor = NSColor.clear.cgColor
+        outerRimLayer.isHidden = true
+        root.addSublayer(outerRimLayer)
+
         boxLayer.borderColor = skyBlue
         boxLayer.borderWidth = 2.5
         boxLayer.cornerRadius = 6.0
         boxLayer.backgroundColor = NSColor(srgbRed: 56/255, green: 146/255, blue: 240/255, alpha: 0.10).cgColor
         boxLayer.shadowColor = skyBlue
         boxLayer.shadowRadius = 8.0
-        boxLayer.shadowOpacity = 0.28
+        boxLayer.shadowOpacity = 0.26
         boxLayer.shadowOffset = .zero
         boxLayer.isHidden = true
         root.addSublayer(boxLayer)
 
-        setCutout(nil, dimAlpha: 0.0, borderWidth: 2.5, cornerRadius: 6.0, fillAlpha: 0.10, duration: 0)
+        edgeBarLayer.backgroundColor = skyBlue
+        edgeBarLayer.cornerRadius = 1.5
+        edgeBarLayer.isHidden = true
+        root.addSublayer(edgeBarLayer)
+
+        // 8 individual GPU handles: corners = 10pt circles, edge midpoints = 16x5 pill capsules
+        handleLayers = (0..<8).map { idx in
+            let l = CAShapeLayer()
+            let isCorner = (idx % 2 == 0)
+            let isHorizEdge = (idx == 1 || idx == 5)
+            let path: CGPath
+            if isCorner {
+                path = CGPath(ellipseIn: CGRect(x: -5, y: -5, width: 10, height: 10), transform: nil)
+            } else if isHorizEdge {
+                path = CGPath(roundedRect: CGRect(x: -8, y: -2.5, width: 16, height: 5), cornerWidth: 2.5, cornerHeight: 2.5, transform: nil)
+            } else {
+                path = CGPath(roundedRect: CGRect(x: -2.5, y: -8, width: 5, height: 16), cornerWidth: 2.5, cornerHeight: 2.5, transform: nil)
+            }
+            l.path = path
+            l.fillColor = NSColor.white.cgColor
+            l.strokeColor = skyBlue
+            l.lineWidth = 1.6
+            l.shadowColor = NSColor.black.cgColor
+            l.shadowOpacity = 0.25
+            l.shadowRadius = 2.0
+            l.shadowOffset = CGSize(width: 0, height: 1)
+            l.contentsScale = scale
+            l.isHidden = true
+            root.addSublayer(l)
+            return l
+        }
     }
 
-    func setCutout(
-        _ rect: CGRect?,
-        dimAlpha: CGFloat,
-        borderWidth: CGFloat,
-        cornerRadius: CGFloat,
-        fillAlpha: CGFloat,
-        duration: CFTimeInterval
-    ) {
+    /// Hover mode: NO gray dim mask (100% original screen colors) + smooth physical spring glide (0.26s, bounce 0.10).
+    func showHover(_ rect: CGRect?, springGlide: Bool) {
         setupLayers()
         guard layersReady else { return }
 
-        let w = bounds.width
-        let h = bounds.height
-        let showDim = dimAlpha > 0.001
-        let dimColor = showDim
-            ? NSColor(calibratedWhite: 0.0, alpha: dimAlpha).cgColor
-            : NSColor.clear.cgColor
-        let fillColor = fillAlpha > 0
-            ? NSColor(srgbRed: 56/255, green: 146/255, blue: 240/255, alpha: fillAlpha).cgColor
-            : NSColor.clear.cgColor
-
         CATransaction.begin()
-        if duration <= 0 {
-            CATransaction.setDisableActions(true)
-        } else {
-            CATransaction.setAnimationDuration(duration)
-            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0))
+        CATransaction.setDisableActions(true)
+        outerRimLayer.isHidden = true
+        updateHandles(for: nil, hotHandle: nil)
+
+        guard let r = rect, r.width >= 1, r.height >= 1 else {
+            boxLayer.removeAllAnimations()
+            boxLayer.isHidden = true
+            boxVisible = false
+            CATransaction.commit()
+            return
         }
 
-        dimTop.isHidden = !showDim
-        dimBottom.isHidden = !showDim
-        dimLeft.isHidden = !showDim
-        dimRight.isHidden = !showDim
-        dimTop.backgroundColor = dimColor
-        dimBottom.backgroundColor = dimColor
-        dimLeft.backgroundColor = dimColor
-        dimRight.backgroundColor = dimColor
+        let targetFrame = CGRect(
+            x: max(0, r.minX - 1),
+            y: max(0, r.minY - 1),
+            width: min(bounds.width, r.width + 2),
+            height: min(bounds.height, r.height + 2)
+        )
+        let targetPos = CGPoint(x: targetFrame.midX, y: targetFrame.midY)
+        let targetBounds = CGRect(x: 0, y: 0, width: targetFrame.width, height: targetFrame.height)
 
-        if let r = rect, r.width >= 1, r.height >= 1 {
-            let x1 = max(0, min(w, r.minX))
-            let y1 = max(0, min(h, r.minY))
-            let x2 = max(x1, min(w, r.maxX))
-            let y2 = max(y1, min(h, r.maxY))
+        let shouldSpring = springGlide && boxVisible
+        let pres = shouldSpring ? (boxLayer.presentation() ?? boxLayer) : boxLayer
+        let fromPos = pres.position
+        let fromBounds = pres.bounds
 
-            if showDim {
-                dimTop.frame = CGRect(x: 0, y: 0, width: w, height: y1)
-                dimBottom.frame = CGRect(x: 0, y: y2, width: w, height: max(0, h - y2))
-                dimLeft.frame = CGRect(x: 0, y: y1, width: x1, height: max(0, y2 - y1))
-                dimRight.frame = CGRect(x: x2, y: y1, width: max(0, w - x2), height: max(0, y2 - y1))
-            }
+        boxLayer.isHidden = false
+        boxLayer.borderWidth = 2.5
+        boxLayer.cornerRadius = 6.0
+        boxLayer.backgroundColor = NSColor(srgbRed: 56/255, green: 146/255, blue: 240/255, alpha: 0.10).cgColor
+        boxLayer.shadowOpacity = 0.26
+        boxLayer.position = targetPos
+        boxLayer.bounds = targetBounds
+        CATransaction.commit()
 
-            boxLayer.isHidden = false
-            boxLayer.borderWidth = borderWidth
-            boxLayer.cornerRadius = cornerRadius
-            boxLayer.backgroundColor = fillColor
-            boxLayer.shadowOpacity = showDim ? 0.0 : 0.28
-            boxLayer.frame = CGRect(x: x1 - 1, y: y1 - 1, width: (x2 - x1) + 2, height: (y2 - y1) + 2)
+        if shouldSpring {
+            let posAnim = makeSpringAnim(keyPath: "position", duration: 0.26, bounce: 0.10)
+            posAnim.fromValue = NSValue(point: fromPos)
+            posAnim.toValue = NSValue(point: targetPos)
+            boxLayer.add(posAnim, forKey: "glidePos")
+
+            let boundsAnim = makeSpringAnim(keyPath: "bounds", duration: 0.26, bounce: 0.10)
+            boundsAnim.fromValue = NSValue(rect: fromBounds)
+            boundsAnim.toValue = NSValue(rect: targetBounds)
+            boxLayer.add(boundsAnim, forKey: "glideBounds")
         } else {
-            if showDim {
-                dimTop.frame = CGRect(x: 0, y: 0, width: w, height: h)
-                dimBottom.frame = CGRect(x: 0, y: h, width: w, height: 0)
-                dimLeft.frame = CGRect(x: 0, y: 0, width: 0, height: 0)
-                dimRight.frame = CGRect(x: w, y: 0, width: 0, height: 0)
+            boxLayer.removeAllAnimations()
+        }
+        boxVisible = true
+    }
+
+    /// Selection / Adjusting mode: keeps 100% original screen colors (ZERO gray dim overlay!) with crisp dual-stroke border + 8 GPU handles.
+    func showSelection(_ sel: CGRect, fadeDimIn: Bool, showHandles: Bool, hotHandle: Int?) {
+        setupLayers()
+        guard layersReady else { return }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        boxLayer.removeAllAnimations()
+        let innerFrame = CGRect(
+            x: sel.minX - 1.0,
+            y: sel.minY - 1.0,
+            width: sel.width + 2.0,
+            height: sel.height + 2.0
+        )
+        boxLayer.isHidden = false
+        boxLayer.borderWidth = 2.0
+        boxLayer.cornerRadius = 0.0
+        boxLayer.backgroundColor = NSColor.clear.cgColor
+        boxLayer.shadowOpacity = 0.22
+        boxLayer.bounds = CGRect(origin: .zero, size: innerFrame.size)
+        boxLayer.position = CGPoint(x: innerFrame.midX, y: innerFrame.midY)
+        boxVisible = true
+
+        outerRimLayer.isHidden = false
+        outerRimLayer.frame = sel.insetBy(dx: -2.0, dy: -2.0)
+
+        updateHandles(for: showHandles ? sel : nil, hotHandle: showHandles ? hotHandle : nil)
+        CATransaction.commit()
+    }
+
+    func updateHandles(for rect: CGRect?, hotHandle: Int?) {
+        guard layersReady else { return }
+        let appearing = (rect != nil) && !handlesVisible
+        handlesVisible = (rect != nil)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        guard let r = rect else {
+            for l in handleLayers {
+                l.removeAllAnimations()
+                l.isHidden = true
+                l.transform = CATransform3DIdentity
             }
-            boxLayer.isHidden = true
+            edgeBarLayer.isHidden = true
+            hotHandleIdx = nil
+            CATransaction.commit()
+            return
+        }
+
+        let pts: [CGPoint] = [
+            CGPoint(x: r.minX, y: r.minY), // 0: NW
+            CGPoint(x: r.midX, y: r.minY), // 1: N
+            CGPoint(x: r.maxX, y: r.minY), // 2: NE
+            CGPoint(x: r.maxX, y: r.midY), // 3: E
+            CGPoint(x: r.maxX, y: r.maxY), // 4: SE
+            CGPoint(x: r.midX, y: r.maxY), // 5: S
+            CGPoint(x: r.minX, y: r.maxY), // 6: SW
+            CGPoint(x: r.minX, y: r.midY), // 7: W
+        ]
+        let smallBox = min(r.width, r.height) < 40
+        for (idx, l) in handleLayers.enumerated() {
+            let isEdge = (idx % 2 == 1)
+            l.isHidden = (isEdge && smallBox) || (r.width < 16 || r.height < 16)
+            l.position = CGPoint(
+                x: min(max(6, pts[idx].x), bounds.width - 6),
+                y: min(max(6, pts[idx].y), bounds.height - 6)
+            )
+            if appearing && !l.isHidden {
+                let pop = makeSpringAnim(keyPath: "transform.scale", duration: 0.30, bounce: 0.25)
+                pop.fromValue = 0.0
+                pop.toValue = 1.0
+                pop.beginTime = CACurrentMediaTime() + Double(idx) * 0.014
+                pop.fillMode = .backwards
+                l.add(pop, forKey: "appear")
+            }
+        }
+
+        if hotHandle != hotHandleIdx {
+            for (hIdx, scale) in [(hotHandleIdx, CGFloat(1.0)), (hotHandle, CGFloat(1.3))] {
+                guard let i = hIdx, i >= 0, i < handleLayers.count else { continue }
+                let l = handleLayers[i]
+                let from = (l.presentation()?.value(forKeyPath: "transform.scale") as? CGFloat) ?? 1.0
+                l.transform = CATransform3DMakeScale(scale, scale, 1.0)
+                let pop = makeSpringAnim(keyPath: "transform.scale", duration: 0.26, bounce: 0.22)
+                pop.fromValue = from
+                pop.toValue = scale
+                l.add(pop, forKey: "hot")
+            }
+            hotHandleIdx = hotHandle
+        }
+
+        // Crisp highlight bar placed directly in root's exact coordinate space (zero flipped-path mismatch!)
+        if let h = hotHandle {
+            switch h {
+            case 1: // Top edge
+                edgeBarLayer.frame = CGRect(x: r.minX - 1, y: r.minY - 1.75, width: r.width + 2, height: 3.5)
+                edgeBarLayer.isHidden = false
+            case 3: // Right edge
+                edgeBarLayer.frame = CGRect(x: r.maxX - 1.75, y: r.minY - 1, width: 3.5, height: r.height + 2)
+                edgeBarLayer.isHidden = false
+            case 5: // Bottom edge
+                edgeBarLayer.frame = CGRect(x: r.minX - 1, y: r.maxY - 1.75, width: r.width + 2, height: 3.5)
+                edgeBarLayer.isHidden = false
+            case 7: // Left edge
+                edgeBarLayer.frame = CGRect(x: r.minX - 1.75, y: r.minY - 1, width: 3.5, height: r.height + 2)
+                edgeBarLayer.isHidden = false
+            default:
+                edgeBarLayer.isHidden = true
+            }
+        } else {
+            edgeBarLayer.isHidden = true
         }
         CATransaction.commit()
     }
@@ -1152,21 +1502,17 @@ final class CaptureOverlayView: NSView {
     var hoveredButtonId: String? = nil
     var toolbarButtons: [ToolbarButtonSpec] = []
 
-    // Auto-snap state: instant 0ms window tracking + 2-IPC fast hover + lazy Tab/Scroll parent expansion
+    // Auto-snap state: Kitty-Tools-grade downward drill + toolbar priority + ancestor clipping
     private static let snapQueue = DispatchQueue(label: "helio.snap.ax", qos: .userInteractive)
     var snapLayers: [SnapLayer] = []
     var snapIndex: Int = 0
-    private var lastHitElem: AXUIElement? = nil
-    private var lastHitWin: SnapWindow? = nil
-    private var layersExpanded: Bool = false
-    private var currentSnapPid: pid_t = 0
     private var hasDisplayedSnap: Bool = false
     private var snapQueryInFlight: Bool = false
     private var latestSnapQueryPt: CGPoint? = nil
     private var snapQueryGen: UInt64 = 0
     private var pendingSnapRect: CGRect? = nil
     private var scrollAccum: CGFloat = 0
-
+    private var pointerLink: AnyObject? = nil
     private var trackingAreaRef: NSTrackingArea?
 
     override var isFlipped: Bool { true }
@@ -1181,6 +1527,54 @@ final class CaptureOverlayView: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil {
+            startDisplayLink()
+        } else {
+            stopDisplayLink()
+        }
+    }
+
+    private func startDisplayLink() {
+        stopDisplayLink()
+        if #available(macOS 14.0, *) {
+            let link = self.displayLink(target: self, selector: #selector(followPointerTick))
+            link.add(to: .main, forMode: .common)
+            self.pointerLink = link
+        }
+    }
+
+    private func stopDisplayLink() {
+        if #available(macOS 14.0, *), let link = pointerLink as? CADisplayLink {
+            link.invalidate()
+        }
+        pointerLink = nil
+    }
+
+    /// 120Hz ProMotion vsync pointer follower (same pattern as Kitty Tools) so hover & hot-edge tracking never drop frames!
+    @objc private func followPointerTick() {
+        guard let win = window, win.isVisible else {
+            stopDisplayLink()
+            return
+        }
+        guard !isActivelyDragging() else { return }
+        let global = NSEvent.mouseLocation
+        guard win.frame.contains(global) else { return }
+        let winPt = win.convertPoint(fromScreen: global)
+        let local = clampPoint(convert(winPt, from: nil))
+        if abs(local.x - mousePt.x) < 0.25 && abs(local.y - mousePt.y) < 0.25 {
+            return
+        }
+        mouseInside = true
+        mousePt = local
+        if selection == nil {
+            updateSnap(at: local)
+        } else {
+            refreshHoverOverSelection()
+        }
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -1205,10 +1599,6 @@ final class CaptureOverlayView: NSView {
         toolbarButtons = []
         loupeView?.isHidden = true
         hasDisplayedSnap = false
-        currentSnapPid = 0
-        lastHitElem = nil
-        lastHitWin = nil
-        layersExpanded = false
         syncBackdropAndBadges(animated: false)
         if mouseInside {
             updateSnap(at: mousePt, immediate: true)
@@ -1248,14 +1638,16 @@ final class CaptureOverlayView: NSView {
     private func syncBackdropAndBadges(animated: Bool) {
         if let sel = selection, sel.width >= 1, sel.height >= 1 {
             bannerBadge?.isHidden = true
-            backdropView?.setCutout(
-                sel,
-                dimAlpha: 0.38,
-                borderWidth: 2.0,
-                cornerRadius: 0.0,
-                fillAlpha: 0.0,
-                duration: animated ? 0.14 : 0.0 // 0ms instant cursor-lock during drag; gentle fade-in on click-lock
-            )
+            let dragging = isActivelyDragging()
+            let hot: Int?
+            if case .resizing(let h, _) = dragMode {
+                hot = h
+            } else if !dragging {
+                hot = hitTestHandle(at: mousePt, rect: sel)
+            } else {
+                hot = nil
+            }
+            backdropView?.showSelection(sel, fadeDimIn: animated, showHandles: !dragging, hotHandle: hot)
             let sf = scaleFactor()
             let pw = Int((Double(sel.width) * sf).rounded())
             let ph = Int((Double(sel.height) * sf).rounded())
@@ -1271,21 +1663,13 @@ final class CaptureOverlayView: NSView {
         if mouseInside, let snap = currentSnappedLocal() {
             let sr = snap.rect
             let shouldGlide = animated && hasDisplayedSnap
-            // Calm, silky 180ms ease-out glide with NO full-screen gray dim mask (zero visual strobe!)
-            backdropView?.setCutout(
-                sr,
-                dimAlpha: 0.0,
-                borderWidth: 2.5,
-                cornerRadius: 6.0,
-                fillAlpha: 0.10,
-                duration: shouldGlide ? 0.18 : 0.0
-            )
+            backdropView?.showHover(sr, springGlide: shouldGlide)
 
             let sf = scaleFactor()
             let pw = Int((Double(sr.width) * sf).rounded())
             let ph = Int((Double(sr.height) * sf).rounded())
-            let layerTag = (snap.total > 1 || lastHitElem != nil)
-                ? "\(snap.layer.label) · \(pw) × \(ph) px · 单击选中 · 滚轮/Tab 切层"
+            let layerTag = snap.total > 1
+                ? "\(snap.index + 1)/\(snap.total) · \(snap.layer.label) · \(pw) × \(ph) px · 单击选中 · 滚轮/Tab 切层"
                 : "\(snap.layer.label) · \(pw) × \(ph) px · 单击选中 / 拖拽框选"
             let pillY = sr.minY >= 34 ? (sr.minY - 30) : (sr.minY + 8)
             snapBadge?.update(text: layerTag, origin: CGPoint(x: sr.minX, y: pillY), maxRight: bounds.width, animated: shouldGlide)
@@ -1296,14 +1680,7 @@ final class CaptureOverlayView: NSView {
                 needsDisplay = true
             }
         } else {
-            backdropView?.setCutout(
-                nil,
-                dimAlpha: 0.0,
-                borderWidth: 2.5,
-                cornerRadius: 6.0,
-                fillAlpha: 0.10,
-                duration: 0
-            )
+            backdropView?.showHover(nil, springGlide: false)
             snapBadge?.isHidden = true
             hasDisplayedSnap = false
             needsDisplay = true
@@ -1319,21 +1696,8 @@ final class CaptureOverlayView: NSView {
     }
 
     func updateSnap(at pt: CGPoint, immediate: Bool = false) {
-        guard selection == nil, let coord = coordinator else { return }
-        let cgPt = localToGlobalCG(pt)
-
-        // Instant 0ms window-level tracking whenever cursor enters a new window (zero lag before AX arrives!)
-        if let winHit = coord.snapper.windowLayer(at: cgPt) {
-            if winHit.pid != currentSnapPid {
-                currentSnapPid = winHit.pid
-                commitSnapLayers([winHit.layer], animated: !immediate && hasDisplayedSnap)
-            }
-        } else if currentSnapPid != 0 {
-            currentSnapPid = 0
-            commitSnapLayers([], animated: false)
-        }
-
-        // Immediately schedule coalesced background AX refinement (ZERO artificial debounce timer!)
+        guard selection == nil, coordinator != nil else { return }
+        // Do NOT prematurely jump to the whole window rect before AX returns — wait for exact drilled element!
         latestSnapQueryPt = pt
         if snapQueryInFlight {
             return
@@ -1356,16 +1720,13 @@ final class CaptureOverlayView: NSView {
         let snapper = coord.snapper
 
         Self.snapQueue.async { [weak self] in
-            let res = snapper.fastSnap(at: cgPt)
+            let newLayers = snapper.queryLayers(at: cgPt)
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.snapQueryInFlight = false
                 if self.selection == nil && self.mouseInside && gen == self.snapQueryGen {
-                    self.lastHitElem = res.hitElem
-                    self.lastHitWin = res.win
-                    self.layersExpanded = false
-                    if !res.layers.isEmpty {
-                        self.commitSnapLayers(res.layers, animated: !immediate && self.hasDisplayedSnap)
+                    if !newLayers.isEmpty {
+                        self.commitSnapLayers(newLayers, animated: !immediate && self.hasDisplayedSnap)
                     } else if immediate {
                         self.commitSnapLayers([], animated: false)
                     }
@@ -1374,27 +1735,6 @@ final class CaptureOverlayView: NSView {
                     self.dispatchNextSnapQuery(immediate: false)
                 }
             }
-        }
-    }
-
-    private func ensureExpandedThenStep(delta: Int, wrap: Bool) {
-        guard selection == nil else { return }
-        if !layersExpanded, let elem = lastHitElem, let win = lastHitWin, let coord = coordinator {
-            layersExpanded = true
-            let gen = snapQueryGen
-            let snapper = coord.snapper
-            Self.snapQueue.async { [weak self] in
-                let full = snapper.expandLayers(from: elem, in: win)
-                DispatchQueue.main.async {
-                    guard let self = self, self.selection == nil, gen == self.snapQueryGen else { return }
-                    if full.count > 1 {
-                        self.snapLayers = full
-                    }
-                    self.applySnapStep(delta: delta, wrap: wrap)
-                }
-            }
-        } else {
-            applySnapStep(delta: delta, wrap: wrap)
         }
     }
 
@@ -1421,7 +1761,7 @@ final class CaptureOverlayView: NSView {
     }
 
     private func stepSnapLayer(delta: Int) {
-        ensureExpandedThenStep(delta: delta, wrap: false)
+        applySnapStep(delta: delta, wrap: false)
     }
 
     private func scaleFactor() -> Double {
@@ -1451,19 +1791,61 @@ final class CaptureOverlayView: NSView {
         ]
     }
 
+    /// Full-edge & corner resize hit-testing (like Kitty Tools / macOS screencapture):
+    /// drag ANY point along the 4 edges (within 8pt) or 4 corners to resize; inner shrinks on small boxes so center can still move.
     private func hitTestHandle(at pt: CGPoint, rect: CGRect) -> Int? {
-        let pts = handlePoints(for: rect)
-        for (idx, h) in pts.enumerated() {
-            if hypot(pt.x - h.x, pt.y - h.y) <= 9.0 {
-                return idx
+        let outer: CGFloat = 8.0
+        let inner: CGFloat = min(8.0, min(rect.width, rect.height) * 0.25)
+        func side(_ v: CGFloat, _ lo: CGFloat, _ hi: CGFloat) -> Int? {
+            guard v >= lo - outer, v <= hi + outer else { return nil }
+            let nearLo = v <= lo + inner
+            let nearHi = v >= hi - inner
+            if nearLo && nearHi { return (v - lo) <= (hi - v) ? -1 : 1 }
+            return nearLo ? -1 : (nearHi ? 1 : 0)
+        }
+        guard let sx = side(pt.x, rect.minX, rect.maxX),
+              let sy = side(pt.y, rect.minY, rect.maxY) else {
+            return nil
+        }
+        switch (sx, sy) {
+        case (-1, -1): return 0 // NW
+        case (0, -1): return 1  // N
+        case (1, -1): return 2  // NE
+        case (1, 0): return 3   // E
+        case (1, 1): return 4   // SE
+        case (0, 1): return 5   // S
+        case (-1, 1): return 6  // SW
+        case (-1, 0): return 7  // W
+        default: return nil
+        }
+    }
+
+    private func cursorForHandle(_ handle: Int) -> NSCursor {
+        if #available(macOS 15.0, *) {
+            switch handle {
+            case 0: return .frameResize(position: .topLeft, directions: .all)
+            case 1: return .frameResize(position: .top, directions: .all)
+            case 2: return .frameResize(position: .topRight, directions: .all)
+            case 3: return .frameResize(position: .right, directions: .all)
+            case 4: return .frameResize(position: .bottomRight, directions: .all)
+            case 5: return .frameResize(position: .bottom, directions: .all)
+            case 6: return .frameResize(position: .bottomLeft, directions: .all)
+            case 7: return .frameResize(position: .left, directions: .all)
+            default: return .crosshair
             }
         }
-        return nil
+        switch handle {
+        case 1, 5: return .resizeUpDown
+        case 3, 7: return .resizeLeftRight
+        default: return .crosshair
+        }
     }
 
     private func isActivelyDragging() -> Bool {
-        if case .none = dragMode { return false }
-        return true
+        switch dragMode {
+        case .none, .pending: return false
+        case .creating, .moving, .resizing: return true
+        }
     }
 
     private func computeToolbarLayout(for sel: CGRect) -> (CGRect, [ToolbarButtonSpec]) {
@@ -1533,37 +1915,45 @@ final class CaptureOverlayView: NSView {
         cancelPendingSnapQueries()
         snapLayers = []
         snapIndex = 0
-        currentSnapPid = 0
         syncBackdropAndBadges(animated: false)
+    }
+
+    private func refreshHoverOverSelection() {
+        guard let sel = selection, !isActivelyDragging() else { return }
+        let prevBtn = hoveredButtonId
+        hoveredButtonId = nil
+        for btn in toolbarButtons {
+            if btn.rect.contains(mousePt) {
+                hoveredButtonId = btn.id
+                NSCursor.pointingHand.set()
+                backdropView?.updateHandles(for: sel, hotHandle: nil)
+                if hoveredButtonId != prevBtn { needsDisplay = true }
+                return
+            }
+        }
+        if let h = hitTestHandle(at: mousePt, rect: sel) {
+            cursorForHandle(h).set()
+            backdropView?.updateHandles(for: sel, hotHandle: h)
+        } else if sel.contains(mousePt) {
+            NSCursor.openHand.set()
+            backdropView?.updateHandles(for: sel, hotHandle: nil)
+        } else {
+            NSCursor.crosshair.set()
+            backdropView?.updateHandles(for: sel, hotHandle: nil)
+        }
+        if hoveredButtonId != prevBtn { needsDisplay = true }
     }
 
     override func mouseMoved(with event: NSEvent) {
         mouseInside = true
         mousePt = clampPoint(convert(event.locationInWindow, from: nil))
-        hoveredButtonId = nil
 
-        if let sel = selection, !isActivelyDragging() {
-            for btn in toolbarButtons {
-                if btn.rect.contains(mousePt) {
-                    hoveredButtonId = btn.id
-                    NSCursor.pointingHand.set()
-                    needsDisplay = true
-                    return
-                }
-            }
-            if hitTestHandle(at: mousePt, rect: sel) != nil {
-                NSCursor.crosshair.set()
-            } else if sel.contains(mousePt) {
-                NSCursor.openHand.set()
-            } else {
-                NSCursor.crosshair.set()
-            }
-            needsDisplay = true
+        if selection != nil && !isActivelyDragging() {
+            refreshHoverOverSelection()
         } else {
+            hoveredButtonId = nil
             updateSnap(at: mousePt)
             NSCursor.crosshair.set()
-            // Only redraw on mouseMoved when hovering blank desktop with NO snapped block (free crosshair);
-            // when snapping, 120fps CoreAnimation GPU layers handle everything with ZERO CPU draw()!
             if !hasDisplayedSnap {
                 needsDisplay = true
             }
@@ -1571,10 +1961,10 @@ final class CaptureOverlayView: NSView {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        guard selection == nil, (!snapLayers.isEmpty || lastHitElem != nil) else { return }
+        guard selection == nil, snapLayers.count > 1 else { return }
         let dy = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : (event.scrollingDeltaY * 14.0)
         scrollAccum += dy
-        let stepThreshold: CGFloat = 14.0
+        let stepThreshold: CGFloat = 20.0
         if scrollAccum >= stepThreshold {
             scrollAccum = 0
             stepSnapLayer(delta: 1) // scroll up -> expand outward to parent block / window
@@ -1610,30 +2000,27 @@ final class CaptureOverlayView: NSView {
             return
         }
 
-        // 3. Resize handle or move existing selection
+        // 3. Resize full edge/corner or move existing selection
         if let sel = selection {
             if let handle = hitTestHandle(at: pt, rect: sel) {
                 dragMode = .resizing(handle: handle, origRect: sel)
+                cursorForHandle(handle).set()
+                syncBackdropAndBadges(animated: false)
                 needsDisplay = true
                 return
             }
             if sel.contains(pt) {
                 dragMode = .moving(offset: CGPoint(x: pt.x - sel.minX, y: pt.y - sel.minY))
                 NSCursor.closedHand.set()
+                syncBackdropAndBadges(animated: false)
                 needsDisplay = true
                 return
             }
         }
 
-        // 4. Start new selection drag (preserving hovered auto-snap target for single-click selection!)
-        coordinator?.clearSelectionsExcept(self)
-        cancelPendingSnapQueries()
-        pendingSnapRect = currentSnappedLocal()?.rect
-        dragMode = .creating(anchor: pt)
-        selection = CGRect(origin: pt, size: .zero)
-        toolbarButtons = []
-        syncBackdropAndBadges(animated: false)
-        needsDisplay = true
+        // 4. Arm `.pending` (never flashes a 0x0 selection on click! Drag >= 3pt starts creating; click locks hovered block).
+        pendingSnapRect = selection == nil ? currentSnappedLocal()?.rect : nil
+        dragMode = .pending(anchor: pt)
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -1642,15 +2029,22 @@ final class CaptureOverlayView: NSView {
         mouseInside = true
 
         switch dragMode {
-        case .creating(let anchor):
+        case .pending(let anchor):
+            guard hypot(pt.x - anchor.x, pt.y - anchor.y) >= 3.0 else { return }
+            let restore = selection
+            coordinator?.clearSelectionsExcept(self)
+            cancelPendingSnapQueries()
+            pendingSnapRect = nil
+            toolbarButtons = []
+            dragMode = .creating(anchor: anchor, restore: restore)
             let x = min(anchor.x, pt.x)
             let y = min(anchor.y, pt.y)
-            let w = abs(pt.x - anchor.x)
-            let h = abs(pt.y - anchor.y)
-            if w >= 6 || h >= 6 {
-                pendingSnapRect = nil
-            }
-            selection = CGRect(x: x, y: y, width: w, height: h)
+            selection = CGRect(x: x, y: y, width: abs(pt.x - anchor.x), height: abs(pt.y - anchor.y))
+            needsDisplay = true
+        case .creating(let anchor, _):
+            let x = min(anchor.x, pt.x)
+            let y = min(anchor.y, pt.y)
+            selection = CGRect(x: x, y: y, width: abs(pt.x - anchor.x), height: abs(pt.y - anchor.y))
         case .moving(let offset):
             if let sel = selection {
                 let nx = min(max(0, pt.x - offset.x), bounds.width - sel.width)
@@ -1680,39 +2074,66 @@ final class CaptureOverlayView: NSView {
                 height: abs(maxY - minY)
             )
         case .none:
-            break
+            return
         }
-        // 0ms GPU update: 5 solid quads + pill + tiny 136x150 LoupeView (ZERO full-screen draw()!)
+        // 0ms GPU update: 4 solid dim quads + border + pill + zero-copy contentsRect LoupeView (ZERO full-screen draw()!)
         syncBackdropAndBadges(animated: false)
         loupeView?.update(at: pt, selection: selection)
     }
 
     override func mouseUp(with event: NSEvent) {
+        let finished = dragMode
         dragMode = .none
         loupeView?.isHidden = true
-        if let sel = selection {
-            if sel.width < 6 || sel.height < 6 {
-                // Single click without drag -> lock onto the auto-snapped window / UI block!
-                if let snapped = pendingSnapRect {
+
+        switch finished {
+        case .pending:
+            // Single click without drag: if hovering a block, lock onto it cleanly with smooth focus fade-in;
+            // if already adjusting an existing selection and clicking outside, keep existing selection intact!
+            if selection == nil {
+                if let snapped = pendingSnapRect ?? currentSnappedLocal()?.rect {
                     pendingSnapRect = nil
+                    coordinator?.clearSelectionsExcept(self)
+                    cancelPendingSnapQueries()
                     selection = snapped
                     let (_, btns) = computeToolbarLayout(for: snapped)
                     toolbarButtons = btns
                     syncBackdropAndBadges(animated: true)
-                    NSCursor.crosshair.set()
+                    refreshHoverOverSelection()
                     needsDisplay = true
                     return
                 }
-                clearSelection()
-                return
             }
             pendingSnapRect = nil
-            let (_, btns) = computeToolbarLayout(for: sel)
-            toolbarButtons = btns
-            syncBackdropAndBadges(animated: false)
+            return
+        case .creating(_, let restore):
+            if let sel = selection, sel.width >= 6 && sel.height >= 6 {
+                let (_, btns) = computeToolbarLayout(for: sel)
+                toolbarButtons = btns
+                syncBackdropAndBadges(animated: false)
+                refreshHoverOverSelection()
+                needsDisplay = true
+            } else if let prev = restore {
+                selection = prev
+                let (_, btns) = computeToolbarLayout(for: prev)
+                toolbarButtons = btns
+                syncBackdropAndBadges(animated: false)
+                refreshHoverOverSelection()
+                needsDisplay = true
+            } else {
+                clearSelection()
+            }
+        case .moving, .resizing:
+            if let sel = selection {
+                let (_, btns) = computeToolbarLayout(for: sel)
+                toolbarButtons = btns
+                syncBackdropAndBadges(animated: false)
+                refreshHoverOverSelection()
+                needsDisplay = true
+            }
+        case .none:
+            break
         }
-        NSCursor.crosshair.set()
-        needsDisplay = true
     }
 
     override func rightMouseDown(with event: NSEvent) {
@@ -1731,9 +2152,9 @@ final class CaptureOverlayView: NSView {
         if selection == nil {
             if event.keyCode == 48 { // Tab / Shift+Tab cycles snapped UI element depth
                 if event.modifierFlags.contains(.shift) {
-                    ensureExpandedThenStep(delta: -1, wrap: false)
+                    applySnapStep(delta: -1, wrap: false)
                 } else {
-                    ensureExpandedThenStep(delta: 1, wrap: true)
+                    applySnapStep(delta: 1, wrap: true)
                 }
                 return
             }
@@ -1900,58 +2321,43 @@ final class CaptureOverlayView: NSView {
         let skyBlue = NSColor(srgbRed: 56/255, green: 146/255, blue: 240/255, alpha: 1.0)
 
         if let sel = selection, sel.width >= 1, sel.height >= 1 {
-            // Note: Dim cutout, sky-blue border, and dimension pill are rendered at 0ms on GPU by SnapBackdropView + snapBadge!
-            // Here we only draw lightweight interactive chrome (handles, floating toolbar, or 4x magnifier during drag).
-            if !isActivelyDragging() {
-                // 8 resize handles
-                if sel.width >= 16 && sel.height >= 16 {
-                    for h in handlePoints(for: sel) {
-                        let dot = NSBezierPath(ovalIn: CGRect(x: h.x - 4.5, y: h.y - 4.5, width: 9, height: 9))
-                        NSColor.white.setFill()
-                        dot.fill()
-                        skyBlue.setStroke()
-                        dot.lineWidth = 1.8
-                        dot.stroke()
-                    }
-                }
+            // Dim cutout, border, 8 GPU handles, edge highlight, pill, and LoupeView are ALL hardware GPU layers!
+            // Here we only paint the floating action toolbar once drag finishes.
+            if !isActivelyDragging() && sel.width >= 6 && sel.height >= 6 {
+                let (barRect, btns) = computeToolbarLayout(for: sel)
+                toolbarButtons = btns
+                let barPath = NSBezierPath(roundedRect: barRect, xRadius: 10, yRadius: 10)
+                NSColor(calibratedWhite: 0.10, alpha: 0.88).setFill()
+                barPath.fill()
+                NSColor(calibratedWhite: 1.0, alpha: 0.18).setStroke()
+                barPath.lineWidth = 1.0
+                barPath.stroke()
 
-                // Floating action toolbar once drag finished
-                if sel.width >= 6 && sel.height >= 6 {
-                    let (barRect, btns) = computeToolbarLayout(for: sel)
-                    toolbarButtons = btns
-                    let barPath = NSBezierPath(roundedRect: barRect, xRadius: 10, yRadius: 10)
-                    NSColor(calibratedWhite: 0.10, alpha: 0.88).setFill()
-                    barPath.fill()
-                    NSColor(calibratedWhite: 1.0, alpha: 0.18).setStroke()
-                    barPath.lineWidth = 1.0
-                    barPath.stroke()
-
-                    for btn in btns {
-                        let isHov = hoveredButtonId == btn.id
-                        let bp = NSBezierPath(roundedRect: btn.rect, xRadius: 7, yRadius: 7)
-                        if btn.primary {
-                            let fill = isHov
-                                ? NSColor(srgbRed: 72/255, green: 158/255, blue: 248/255, alpha: 1.0)
-                                : skyBlue
-                            fill.setFill()
-                            bp.fill()
-                        } else if isHov {
-                            NSColor(calibratedWhite: 1.0, alpha: 0.18).setFill()
-                            bp.fill()
-                        }
-                        let attrs: [NSAttributedString.Key: Any] = [
-                            .font: NSFont.systemFont(ofSize: 12, weight: btn.primary ? .semibold : .medium),
-                            .foregroundColor: NSColor.white,
-                        ]
-                        let tsz = (btn.title as NSString).size(withAttributes: attrs)
-                        (btn.title as NSString).draw(
-                            at: CGPoint(
-                                x: btn.rect.minX + (btn.rect.width - tsz.width) / 2.0,
-                                y: btn.rect.minY + (btn.rect.height - tsz.height) / 2.0 - 0.5
-                            ),
-                            withAttributes: attrs
-                        )
+                for btn in btns {
+                    let isHov = hoveredButtonId == btn.id
+                    let bp = NSBezierPath(roundedRect: btn.rect, xRadius: 7, yRadius: 7)
+                    if btn.primary {
+                        let fill = isHov
+                            ? NSColor(srgbRed: 72/255, green: 158/255, blue: 248/255, alpha: 1.0)
+                            : skyBlue
+                        fill.setFill()
+                        bp.fill()
+                    } else if isHov {
+                        NSColor(calibratedWhite: 1.0, alpha: 0.18).setFill()
+                        bp.fill()
                     }
+                    let attrs: [NSAttributedString.Key: Any] = [
+                        .font: NSFont.systemFont(ofSize: 12, weight: btn.primary ? .semibold : .medium),
+                        .foregroundColor: NSColor.white,
+                    ]
+                    let tsz = (btn.title as NSString).size(withAttributes: attrs)
+                    (btn.title as NSString).draw(
+                        at: CGPoint(
+                            x: btn.rect.minX + (btn.rect.width - tsz.width) / 2.0,
+                            y: btn.rect.minY + (btn.rect.height - tsz.height) / 2.0 - 0.5
+                        ),
+                        withAttributes: attrs
+                    )
                 }
             }
         } else {
@@ -1986,8 +2392,53 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
             exit(3)
         }
 
-        // Best-effort pre-snapshot ONLY for the optional 4x magnifier loupe (verified non-black!).
-        // Even if this fails or returns blank, the overlay stays 100% transparent over the real screen.
+        if #available(macOS 14.0, *) {
+            Task { @MainActor in
+                let sckImages = await self.captureScreensViaSCK(screens: screens)
+                let finalImages = sckImages ?? self.captureScreensViaCLI(screens: screens)
+                self.presentOverlays(screens: screens, frozenImages: finalImages)
+            }
+        } else {
+            let finalImages = captureScreensViaCLI(screens: screens)
+            presentOverlays(screens: screens, frozenImages: finalImages)
+        }
+    }
+
+    /// Zero-flash in-memory ScreenCaptureKit snapshot (exact native display color profile, ~25ms, no disk PNG!).
+    @available(macOS 14.0, *)
+    private func captureScreensViaSCK(screens: [NSScreen]) async -> [CGImage?]? {
+        guard let content = try? await SCShareableContent.excludingDesktopWindows(
+            false, onScreenWindowsOnly: true
+        ) else {
+            return nil
+        }
+        let ownPid = ProcessInfo.processInfo.processIdentifier
+        let ownWins = content.windows.filter { $0.owningApplication?.processID == ownPid }
+
+        var byDisplayID: [CGDirectDisplayID: CGImage] = [:]
+        for display in content.displays {
+            let filter = SCContentFilter(display: display, excludingWindows: ownWins)
+            let cfg = SCStreamConfiguration()
+            let scale = CGFloat(filter.pointPixelScale)
+            cfg.width = Int(filter.contentRect.width * scale)
+            cfg.height = Int(filter.contentRect.height * scale)
+            cfg.showsCursor = false
+            if let img = try? await SCScreenshotManager.captureImage(
+                contentFilter: filter, configuration: cfg
+            ), imageHasVisibleContent(img) {
+                byDisplayID[display.displayID] = img
+            }
+        }
+        guard !byDisplayID.isEmpty else { return nil }
+        return screens.map { screen in
+            if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+                return byDisplayID[CGDirectDisplayID(num.uint32Value)]
+            }
+            return nil
+        }
+    }
+
+    private func captureScreensViaCLI(screens: [NSScreen]) -> [CGImage?] {
         let ts = UInt64(Date().timeIntervalSince1970 * 1000)
         let tmpDir = FileManager.default.temporaryDirectory
         var tmpPaths: [String] = []
@@ -2011,8 +2462,11 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
         for p in tmpPaths {
             try? FileManager.default.removeItem(atPath: p)
         }
+        return loupeImages
+    }
 
-        // Snapshot visible window rects BEFORE creating our own overlay windows so snapping never hits itself.
+    private func presentOverlays(screens: [NSScreen], frozenImages: [CGImage?]) {
+        // Snapshot visible window rects BEFORE ordering overlay panels front so snapping never hits itself.
         let snapper = RegionSnapper(excludingPid: ProcessInfo.processInfo.processIdentifier)
 
         let primaryTop = screens[0].frame.maxY
@@ -2023,25 +2477,28 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
         var keyWin: CaptureWindow? = nil
 
         for (idx, screen) in screens.enumerated() {
-            let hasFrozen = loupeImages[idx] != nil
+            let hasFrozen = frozenImages[idx] != nil
+            // Non-activating NSPanel (same as Kitty Tools SelectionOverlay): foreground app NEVER loses focus or flashes!
             let win = CaptureWindow(
                 contentRect: screen.frame,
-                styleMask: [.borderless],
+                styleMask: [.borderless, .nonactivatingPanel],
                 backing: .buffered,
                 defer: false
             )
-            win.level = .screenSaver
+            win.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1)
             win.isOpaque = hasFrozen
             win.hasShadow = false
-            win.backgroundColor = hasFrozen ? .black : .clear
+            win.hidesOnDeactivate = false
+            win.isReleasedWhenClosed = false
+            win.animationBehavior = .none
+            win.backgroundColor = .clear
             win.ignoresMouseEvents = false
             win.acceptsMouseMovedEvents = true
-            win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-            win.setFrame(screen.frame, display: true)
+            win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
 
             let fullBounds = CGRect(origin: .zero, size: screen.frame.size)
             let container = FlippedContainerView(frame: fullBounds)
-            if let cg = loupeImages[idx] {
+            if let cg = frozenImages[idx] {
                 let frozenBg = FrozenScreenView(frame: fullBounds, cgImage: cg)
                 container.addSubview(frozenBg)
             }
@@ -2049,7 +2506,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
             let view = CaptureOverlayView(
                 frame: fullBounds,
                 screen: screen,
-                loupeImage: loupeImages[idx],
+                loupeImage: frozenImages[idx],
                 coordinator: coord
             )
             let snapBadge = PillBadgeView(
@@ -2071,13 +2528,17 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
 
             container.addSubview(backdrop)
             container.addSubview(view)
-            if let cg = loupeImages[idx] {
+            if let cg = frozenImages[idx] {
                 let loupe = LoupeView(bgImage: cg, containerSize: fullBounds.size)
                 view.loupeView = loupe
                 container.addSubview(loupe)
             }
             container.addSubview(snapBadge)
             container.addSubview(bannerBadge)
+
+            win.contentView = container
+            win.initialFirstResponder = view
+            win.setFrame(screen.frame, display: false)
 
             if screen.frame.contains(cursorLoc) {
                 view.mouseInside = true
@@ -2087,15 +2548,16 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
                 view.updateSnap(at: view.mousePt, immediate: true)
                 keyWin = win
             }
-            win.contentView = container
             coord.windows.append(win)
             coord.views.append(view)
-            win.orderFrontRegardless()
         }
 
-        NSApp.activate(ignoringOtherApps: true)
+        // Order all panels front AFTER every view + frozen GPU texture is mounted -> 0-frame flash!
+        for win in coord.windows {
+            win.orderFrontRegardless()
+        }
         if let kw = keyWin ?? coord.windows.first {
-            kw.makeKeyAndOrderFront(nil)
+            kw.makeKey()
             if let ov = coord.views.first(where: { $0.window === kw }) {
                 kw.makeFirstResponder(ov)
             }

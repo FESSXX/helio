@@ -50,6 +50,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+# Use HELIO_SIGN_IDENTITY (e.g. "Developer ID Application: ...") when provided; otherwise ad-hoc sign.
+SIGN_ID="${HELIO_SIGN_IDENTITY:--}"
+codesign --force --sign "$SIGN_ID" --identifier "io.sunflower.helio.vision" "$APP_DIR/Contents/MacOS/helio-vision" >/dev/null 2>&1 || true
+codesign --force --sign "$SIGN_ID" "$APP_DIR" >/dev/null 2>&1 || true
 echo "Packaged: $APP_DIR"
 ls -lh "$APP_DIR/Contents/MacOS/helio" "$APP_DIR/Contents/Resources/AppIcon.icns"
