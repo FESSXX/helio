@@ -23,6 +23,12 @@ pub const MODELSCOPE_API_BASE: &str = "https://api-inference.modelscope.cn/v1";
 pub const MODELSCOPE_DEFAULT_MODEL: &str = "Qwen/Qwen2.5-72B-Instruct";
 pub const MODELSCOPE_KEYS_URL: &str = "https://modelscope.cn/my/myaccesstoken";
 
+pub const BAILIAN_TOKEN_PLAN_API_BASE: &str =
+    "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1";
+pub const BAILIAN_TOKEN_PLAN_DEFAULT_MODEL: &str = "qwen3.8-flash";
+pub const BAILIAN_TOKEN_PLAN_KEYS_URL: &str =
+    "https://bailian.console.aliyun.com/?tab=model#/api-key";
+
 pub const GROQ_API_BASE: &str = "https://api.groq.com/openai/v1";
 pub const GROQ_DEFAULT_MODEL: &str = "llama-3.3-70b-versatile";
 pub const GROQ_KEYS_URL: &str = "https://console.groq.com/keys";
@@ -51,6 +57,12 @@ pub const MODELSCOPE_FREE_MODELS: [&str; 3] = [
     "Qwen/Qwen2.5-72B-Instruct",
     "Qwen/Qwen3-32B",
     "deepseek-ai/DeepSeek-V3",
+];
+
+pub const BAILIAN_TOKEN_PLAN_MODELS: [&str; 3] = [
+    "qwen3.8-flash",
+    "qwen3.7-plus",
+    "qwen4-max",
 ];
 
 pub const GROQ_FREE_MODELS: [&str; 3] = [
@@ -471,6 +483,8 @@ fn required_key_hint(api_base: &str) -> Option<&'static str> {
         Some("请先在设置中填写硅基流动 API Key（可在设置页一键跳转免费获取）")
     } else if low.contains("modelscope.cn") {
         Some("请先在设置中填写魔搭 ModelScope Token（可在设置页一键跳转免费获取）")
+    } else if low.contains("maas.aliyuncs.com") || low.contains("dashscope") {
+        Some("请先在设置中填写阿里云百炼 / Token Plan API Key")
     } else if low.contains("groq.com") {
         Some("请先在设置中填写 Groq API Key（可在设置页一键跳转免费获取）")
     } else if low.contains("generativelanguage.googleapis.com") {
@@ -719,7 +733,8 @@ fn build_chat_payload(
                 || low_model.contains("qwq")
                 || low_model.contains("kimi")
                 || low_model.contains("hunyuan")
-                || low_base.contains("dashscope"));
+                || low_base.contains("dashscope")
+                || low_base.contains("maas.aliyuncs.com"));
         if is_hybrid_thinking {
             obj.insert("enable_thinking".into(), json!(false));
         }

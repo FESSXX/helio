@@ -52,11 +52,17 @@ pub fn should_auto_dismiss_compact() -> bool {
 /// allow dragging anywhere on empty card background, and float across all Spaces & Full-Screen
 /// apps without switching Spaces or stealing Dock activation) vs. full Editorial window chrome.
 #[cfg(target_os = "macos")]
+pub const EDITORIAL_MIN_WIDTH: f64 = 580.0;
+pub const EDITORIAL_MIN_HEIGHT: f64 = 440.0;
+pub const COMPACT_MIN_WIDTH: f64 = 360.0;
+pub const COMPACT_MIN_HEIGHT: f64 = 188.0;
+
 pub fn set_compact_window_chrome(compact: bool) {
     use objc2::MainThreadMarker;
     use objc2_app_kit::{
         NSApplication, NSWindowButton, NSWindowCollectionBehavior, NSWindowStyleMask,
     };
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
 
     IN_COMPACT_CHROME.store(compact, Ordering::Relaxed);
     // Smart Dynamic Dock: hide from Dock in Compact bubble (unless user forced always-show),
@@ -70,6 +76,12 @@ pub fn set_compact_window_chrome(compact: bool) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
+    let (min_w, min_h) = if compact {
+        (COMPACT_MIN_WIDTH, COMPACT_MIN_HEIGHT)
+    } else {
+        (EDITORIAL_MIN_WIDTH, EDITORIAL_MIN_HEIGHT)
+    };
+    let min_size = NSSize::new(min_w, min_h);
     let app = NSApplication::sharedApplication(mtm);
     for win in app.windows().iter() {
         if !win.styleMask().contains(NSWindowStyleMask::Titled) {
@@ -85,6 +97,16 @@ pub fn set_compact_window_chrome(compact: bool) {
             }
         }
         win.setMovableByWindowBackground(compact);
+        win.setContentMinSize(min_size);
+        win.setMinSize(min_size);
+        let cur = win.frame();
+        if cur.size.width < min_w || cur.size.height < min_h {
+            let new_w = cur.size.width.max(min_w);
+            let new_h = cur.size.height.max(min_h);
+            let new_y = (cur.origin.y + cur.size.height - new_h).max(40.0);
+            let rect = NSRect::new(NSPoint::new(cur.origin.x, new_y), NSSize::new(new_w, new_h));
+            win.setFrame_display_animate(rect, true, false);
+        }
         if compact {
             win.setCollectionBehavior(
                 NSWindowCollectionBehavior::CanJoinAllSpaces
@@ -735,6 +757,13 @@ pub fn resize_window_to(width: f64, height: f64, floating: bool) {
     } else {
         NSNormalWindowLevel
     };
+    let (min_w, min_h) = if IN_COMPACT_CHROME.load(Ordering::Relaxed) {
+        (COMPACT_MIN_WIDTH, COMPACT_MIN_HEIGHT)
+    } else {
+        (EDITORIAL_MIN_WIDTH, EDITORIAL_MIN_HEIGHT)
+    };
+    let width = width.max(min_w);
+    let height = height.max(min_h);
     for win in app.windows().iter() {
         if !win.styleMask().contains(NSWindowStyleMask::Titled) {
             continue;
@@ -1402,13 +1431,77 @@ pub fn read_clipboard_png() -> Result<Vec<u8>, String> {
 }
 
 /// Speak text using macOS built-in offline TTS (`/usr/bin/say`) with configurable speech rate (WPM).
-/// Tracks only Helio's own child process so rapid clicks cancel cleanly with zero UI-thread stall.
-pub fn speak_offline_with_rate(text: &str, rate_wpm: u32) {
+/// Discover installed macOS offline `say` voices once and map each 2-letter language code
+/// (`zh`, `en`, `ja`, `ko`, `fr`, `de`) to the best available system voice name.
+fn installed_say_voices() -> &'static std::collections::HashMap<String, String> {
+    static VOICES: OnceLock<std::collections::HashMap<String, String>> = OnceLock::new();
+    VOICES.get_or_init(|| {
+        let mut map = std::collections::HashMap::new();
+        let preferred = [
+            ("zh", "Tingting"),
+            ("en", "Samantha"),
+            ("ja", "Kyoko"),
+            ("ko", "Yuna"),
+            ("fr", "Thomas"),
+            ("de", "Anna"),
+        ];
+        let Ok(out) = Command::new("say").args(["-v", "?"]).output() else {
+            return map;
+        };
+        if !out.status.success() {
+            return map;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let left = line.split('#').next().unwrap_or("").trim();
+            if left.is_empty() {
+                continue;
+            }
+            let Some((raw_name, raw_locale)) = left.rsplit_once(char::is_whitespace) else {
+                continue;
+            };
+            let voice = raw_name.trim();
+            let locale = raw_locale.trim();
+            if voice.is_empty() || locale.len() < 2 {
+                continue;
+            }
+            let lang_prefix = locale
+                .split(['_', '-'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !matches!(lang_prefix.as_str(), "zh" | "en" | "ja" | "ko" | "fr" | "de") {
+                continue;
+            }
+            let is_preferred = preferred
+                .iter()
+                .any(|&(k, p)| k == lang_prefix && voice.eq_ignore_ascii_case(p));
+            if is_preferred || !map.contains_key(&lang_prefix) {
+                map.insert(lang_prefix, voice.to_string());
+            }
+        }
+        map
+    })
+}
+
+/// Return the installed macOS offline voice for `lang_key` (`zh`/`en`/`ja`/`ko`/`fr`/`de`), or `None`
+/// if this Mac does not have an offline voice installed for that language.
+pub fn offline_voice_for_lang(lang_key: &str) -> Option<&'static str> {
+    installed_say_voices().get(lang_key).map(String::as_str)
+}
+
+/// Speak using macOS offline `/usr/bin/say` for the exact language `lang_key`.
+/// Returns `Err` if no offline voice for `lang_key` is installed on this Mac.
+pub fn speak_offline_for_lang(text: &str, rate_wpm: u32, lang_key: &str) -> Result<(), String> {
     static SAY_CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
     let cleaned = text.trim();
     if cleaned.is_empty() {
-        return;
+        return Ok(());
     }
+
+    let Some(voice) = offline_voice_for_lang(lang_key) else {
+        return Err(String::from("本机未安装该语种的离线语音包"));
+    };
 
     let lock = SAY_CHILD.get_or_init(|| Mutex::new(None));
     if let Ok(mut slot) = lock.lock() {
@@ -1418,30 +1511,40 @@ pub fn speak_offline_with_rate(text: &str, rate_wpm: u32) {
         }
     }
 
-    let voice = if cleaned
+    let rate = rate_wpm.clamp(120, 300).to_string();
+    let child = Command::new("say")
+        .args(["-v", voice, "-r", &rate, cleaned])
+        .spawn()
+        .map_err(|e| format!("无法启动系统离线语音：{e}"))?;
+    if let Ok(mut slot) = lock.lock() {
+        *slot = Some(child);
+    }
+    Ok(())
+}
+
+/// Tracks only Helio's own child process so rapid clicks cancel cleanly with zero UI-thread stall.
+#[allow(dead_code)]
+pub fn speak_offline_with_rate(text: &str, rate_wpm: u32) {
+    let cleaned = text.trim();
+    let lang_key = if cleaned
         .chars()
         .any(|c| (0x3040..=0x30FF).contains(&(c as u32)))
     {
-        "Kyoko"
+        "ja"
+    } else if cleaned
+        .chars()
+        .any(|c| (0xAC00..=0xD7AF).contains(&(c as u32)))
+    {
+        "ko"
     } else if cleaned
         .chars()
         .any(|c| (0x4E00..=0x9FFF).contains(&(c as u32)))
     {
-        "Tingting"
+        "zh"
     } else {
-        "Samantha"
+        "en"
     };
-
-    let rate = rate_wpm.clamp(120, 300).to_string();
-    if let Ok(child) = Command::new("say")
-        .args(["-v", voice, "-r", &rate, cleaned])
-        .spawn()
-        .or_else(|_| Command::new("say").args(["-r", &rate, cleaned]).spawn())
-    {
-        if let Ok(mut slot) = lock.lock() {
-            *slot = Some(child);
-        }
-    }
+    let _ = speak_offline_for_lang(cleaned, rate_wpm, lang_key);
 }
 
 #[derive(Debug)]

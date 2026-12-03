@@ -4,14 +4,14 @@ use std::sync::{Arc, Mutex};
 
 use cpui::{
     App, Appearance, Bitmap, CursorIcon, FileDialog, IconName, Key, Rect, Response, Shortcut,
-    Theme, Ui, Waker, Widget, Window,
+    Style, Theme, Ui, Waker, Widget, Window,
 };
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
-use crate::config::{AppConfig, OcrProvider, TranslateProvider, TtsProvider};
+use crate::config::{AppConfig, OcrProvider, TTS_SUPPORTED_LANGS, TranslateProvider, TtsProvider};
 use crate::doc::{DocFormat, ExportMode, LoadedDocument, SegmentStatus};
 use crate::history::HistoryStore;
 use crate::macos;
@@ -57,6 +57,19 @@ enum DocViewFilter {
     Bilingual,
     TargetOnly,
     ErrorsOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TtsTarget {
+    Source,
+    Result,
+    DictWord,
+    GlossWord(usize),
+    GlossClause(usize),
+    HistoryItem(usize),
+    VocabItem(usize),
+    SettingsPreviewEn,
+    SettingsPreviewZh,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +183,11 @@ pub enum AsyncEvent {
     },
     // --- General ---
     ApiTestFinished(Result<u128, String>),
+    TtsState {
+        req_gen: u64,
+        busy: bool,
+        label: String,
+    },
     ToastMessage(String),
 }
 
@@ -382,6 +400,10 @@ pub struct HelioApp {
 
     // Translation state
     source: String,
+    source_focused: bool,
+    source_hovered: bool,
+    source_textarea_h: f32,
+    source_textarea_rows: u32,
     source_lang: LangCode,
     target_lang: LangCode,
     model: ModelChoice,
@@ -428,6 +450,11 @@ pub struct HelioApp {
     vocab_query: String,
     custom_blacklist_input: String,
     api_testing: bool,
+    tts_loading: bool,
+    tts_req_gen: u64,
+    tts_status: String,
+    tts_active_target: Option<TtsTarget>,
+    tts_lang_voices_open: bool,
     app_icon: Option<Bitmap>,
     perm_accessibility: bool,
     perm_screen_recording: bool,
@@ -466,6 +493,10 @@ impl HelioApp {
             style: cfg.style,
             config: cfg,
             source: String::new(),
+            source_focused: false,
+            source_hovered: false,
+            source_textarea_h: 0.0,
+            source_textarea_rows: 3,
             source_lang: LangCode::Auto,
             target_lang: LangCode::Zh,
             glossary: String::new(),
@@ -501,6 +532,11 @@ impl HelioApp {
             vocab_query: String::new(),
             custom_blacklist_input: String::new(),
             api_testing: false,
+            tts_loading: false,
+            tts_req_gen: 0,
+            tts_status: String::new(),
+            tts_active_target: None,
+            tts_lang_voices_open: false,
             app_icon: Bitmap::from_png(include_bytes!("../assets/icon_ui.png")).ok(),
             perm_accessibility: macos::is_accessibility_granted(),
             perm_screen_recording: macos::is_screen_recording_granted(),
@@ -609,8 +645,49 @@ impl HelioApp {
         self.save_config();
     }
 
-    fn speak(&self, text: &str) {
-        tts::speak(text, &self.config, &self.rt, &self.bridge);
+    fn speak_target(&mut self, target: TtsTarget, text: &str, hint: Option<LangCode>) {
+        self.tts_active_target = Some(target);
+        tts::speak_with_lang(text, hint, &self.config, &self.rt, &self.bridge);
+    }
+
+    fn is_tts_busy(&self, target: TtsTarget) -> bool {
+        self.tts_loading && self.tts_active_target == Some(target)
+    }
+
+    fn source_lang_hint(&self) -> Option<LangCode> {
+        if self.source_lang == LangCode::Auto {
+            None
+        } else {
+            Some(self.source_lang)
+        }
+    }
+
+    fn gloss_lang_hint(&self) -> Option<LangCode> {
+        if self.gloss_targets_translation() {
+            Some(self.target_lang)
+        } else {
+            self.source_lang_hint()
+        }
+    }
+
+    fn tts_tooltip(&self, subject: &str) -> String {
+        match self.config.tts_provider {
+            TtsProvider::System => format!("离线朗读{subject}"),
+            TtsProvider::FishAudio => format!("Fish Audio 朗读{subject}"),
+            TtsProvider::QwenTts => format!("Qwen-TTS 朗读{subject}"),
+            TtsProvider::OpenAiApi => format!("云端朗读{subject}"),
+            TtsProvider::Disabled => String::from("语音朗读已关闭（可在设置中开启）"),
+        }
+    }
+
+    fn clause_tts_hint(&self) -> &'static str {
+        match self.config.tts_provider {
+            TtsProvider::System => "点击短句离线朗读",
+            TtsProvider::FishAudio => "点击短句 · Fish Audio 朗读",
+            TtsProvider::QwenTts => "点击短句 · Qwen-TTS 朗读",
+            TtsProvider::OpenAiApi => "点击短句 · 云端朗读",
+            TtsProvider::Disabled => "语音朗读已关闭",
+        }
     }
 
     fn refresh_permissions(&mut self) {
@@ -660,6 +737,7 @@ impl HelioApp {
             ),
             TranslateProvider::SiliconFlowFree
             | TranslateProvider::ModelScopeFree
+            | TranslateProvider::BailianTokenPlan
             | TranslateProvider::GroqFree
             | TranslateProvider::GeminiFree
             | TranslateProvider::OpenRouterFree => {
@@ -697,6 +775,7 @@ impl HelioApp {
             TranslateProvider::ZhipuFree => "智谱",
             TranslateProvider::SiliconFlowFree => "硅基",
             TranslateProvider::ModelScopeFree => "魔搭",
+            TranslateProvider::BailianTokenPlan => "百炼",
             TranslateProvider::GroqFree => "Groq",
             TranslateProvider::GeminiFree => "Gemini",
             TranslateProvider::OpenRouterFree => "OpenRouter",
@@ -762,6 +841,7 @@ impl HelioApp {
             TranslateProvider::ZhipuFree
             | TranslateProvider::SiliconFlowFree
             | TranslateProvider::ModelScopeFree
+            | TranslateProvider::BailianTokenPlan
             | TranslateProvider::GroqFree
             | TranslateProvider::GeminiFree
             | TranslateProvider::OpenRouterFree => {
@@ -806,6 +886,7 @@ impl HelioApp {
             TranslateProvider::ZhipuFree
             | TranslateProvider::SiliconFlowFree
             | TranslateProvider::ModelScopeFree
+            | TranslateProvider::BailianTokenPlan
             | TranslateProvider::GroqFree
             | TranslateProvider::GeminiFree
             | TranslateProvider::OpenRouterFree => {
@@ -1869,6 +1950,20 @@ impl HelioApp {
                         Err(e) => format!("测试失败：{e}"),
                     });
                 }
+                AsyncEvent::TtsState {
+                    req_gen,
+                    busy,
+                    label,
+                } => {
+                    if req_gen >= self.tts_req_gen {
+                        self.tts_req_gen = req_gen;
+                        self.tts_loading = busy;
+                        self.tts_status = if busy { label } else { String::new() };
+                        if !busy {
+                            self.tts_active_target = None;
+                        }
+                    }
+                }
                 AsyncEvent::ToastMessage(msg) => {
                     self.pending_toast = Some(msg);
                 }
@@ -2298,13 +2393,16 @@ impl HelioApp {
                         ui.badge(&card.source);
                     }
                     ui.spacer();
+                    let dict_busy = self.is_tts_busy(TtsTarget::DictWord);
                     if ui
-                        .button("朗读")
+                        .button(if dict_busy { "合成中…" } else { "朗读" })
                         .icon(IconName::Volume)
                         .small()
+                        .loading(dict_busy)
+                        .tooltip(self.tts_tooltip("单词"))
                         .clicked()
                     {
-                        self.speak(&card.word);
+                        self.speak_target(TtsTarget::DictWord, &card.word, None);
                     }
                 });
 
@@ -2464,16 +2562,19 @@ impl HelioApp {
                                 });
                         }
                         ui.spacer();
+                        let word_busy = self.is_tts_busy(TtsTarget::GlossWord(idx));
                         if ui
                             .button("朗读")
                             .icon(IconName::Volume)
                             .icon_only()
                             .ghost()
                             .small()
-                            .tooltip("离线朗读此词")
+                            .loading(word_busy)
+                            .tooltip(self.tts_tooltip("此词"))
                             .clicked()
                         {
-                            self.speak(&item.src);
+                            let hint = self.gloss_lang_hint();
+                            self.speak_target(TtsTarget::GlossWord(idx), &item.src, hint);
                         }
                         if ui
                             .button(if is_starred { "★" } else { "☆" })
@@ -2657,13 +2758,14 @@ impl HelioApp {
                             ui.row().w_fill().items_center().children(|ui| {
                                 ui.text("短句意群").text_sm().muted();
                                 ui.spacer();
-                                ui.text("点击短句离线朗读").text_sm().muted();
+                                ui.text(self.clause_tts_hint()).text_sm().muted();
                             });
                         }
 
-                        for clause in &clauses {
+                        for (c_idx, clause) in clauses.iter().enumerate() {
                             let (role_bg, role_fg) = pos_badge_colors(&clause.role, is_dark);
                             let hover_bg = ui.theme().secondary;
+                            let clause_busy = self.is_tts_busy(TtsTarget::GlossClause(c_idx));
                             let (_, resp) = ui
                                 .column()
                                 .w_fill()
@@ -2689,6 +2791,10 @@ impl HelioApp {
                                                 });
                                         }
                                         ui.text(&clause.src).font_semibold();
+                                        if clause_busy && !self.tts_status.is_empty() {
+                                            ui.spacer();
+                                            ui.text(&self.tts_status).text_sm().muted();
+                                        }
                                     });
                                     ui.text(&clause.tgt).text_sm().muted();
                                 });
@@ -2696,7 +2802,8 @@ impl HelioApp {
                                 ui.set_cursor(CursorIcon::Pointer);
                             }
                             if resp.clicked() {
-                                self.speak(&clause.src);
+                                let hint = self.gloss_lang_hint();
+                                self.speak_target(TtsTarget::GlossClause(c_idx), &clause.src, hint);
                             }
                         }
                     });
@@ -2722,7 +2829,7 @@ impl HelioApp {
     // SHEET PAGES (All live seamlessly inside ONE floating white sheet!)
     // =========================================================================
     fn render_translate_page(&mut self, ui: &mut Ui<'_>) {
-        let (win_w, _) = ui.window_size();
+        let (win_w, win_h) = ui.window_size();
         let narrow = win_w < 640.0;
         let very_narrow = win_w < 540.0;
         let hpad: f32 = if narrow { 12.0 } else { 24.0 };
@@ -2793,7 +2900,74 @@ impl HelioApp {
 
         ui.separator();
 
-        // Zone 1 (FIXED): Always-editable Source Input + clean single-line Action Toolbar (never wraps!)
+        // Zone 1 (FIXED): Always-editable Source Input with fixed height, crisp rounded frame &
+        // inner scrolling + clean single-line Action Toolbar (never wraps!)
+        // Compute frame width strictly from `win_w` (never from child rect) so layout can NEVER feedback-grow,
+        // and keep `box_h` strictly fixed regardless of text length so typing/pasting never jumps height!
+        let theme = ui.theme();
+        // Inset the inner scroll viewport strictly inside the rounded corners so its rectangular clip
+        // never paints over the 4 rounded border arcs.
+        let frame_pad: f32 = (theme.radius * 0.38 + 1.5).ceil().max(4.0);
+        let exact_frame_w = (win_w - 66.0 - hpad * 2.0).max(200.0);
+        let inner_w = (exact_frame_w - 2.0 * frame_pad).max(180.0);
+        let text_measure_w = (inner_w - 22.0).max(160.0);
+        let font_sz = theme.font_size;
+        let chars_per_line = (text_measure_w / (font_sz * 0.98)).max(12.0);
+        let fixed_rows: u32 = if win_h >= 500.0 { 4 } else { 3 };
+        let mut est_lines: u32 = 0;
+        let mut has_wrap = false;
+        for line in self.source.split('\n') {
+            let units: f32 = line
+                .chars()
+                .map(|c| if c.is_ascii() { 0.58 } else { 1.04 })
+                .sum();
+            let wrapped = (units / chars_per_line).ceil().max(1.0) as u32;
+            if wrapped > 1 {
+                has_wrap = true;
+            }
+            est_lines = est_lines.saturating_add(wrapped);
+        }
+        if est_lines > fixed_rows || (has_wrap && est_lines >= fixed_rows) {
+            est_lines = est_lines.saturating_add(1);
+        }
+        let line_advance = (font_sz * 1.5).round().max(20.0);
+        let inner_rows = est_lines.max(fixed_rows).min(80);
+        let base_textarea_h =
+            theme.control_height + (fixed_rows.saturating_sub(1) as f32) * line_advance;
+        let base_clip_h = (base_textarea_h - 6.0).max(40.0);
+        let est_inner_h =
+            theme.control_height + (inner_rows.saturating_sub(1) as f32) * line_advance;
+        let inner_textarea_h = if inner_rows == fixed_rows {
+            base_textarea_h
+        } else if self.source_textarea_rows == inner_rows && self.source_textarea_h > 10.0 {
+            self.source_textarea_h
+        } else {
+            est_inner_h
+        };
+        // Trim 3px on each edge of inner TextInput so all 4 of its own borders + focus ring sit
+        // strictly outside the clip rect; only our outer fixed frame's border & focus ring render.
+        let clip_h = (inner_textarea_h - 6.0).max(base_clip_h);
+        let box_h = base_clip_h + 2.0 * frame_pad;
+
+        let frame_border = if self.source_focused {
+            theme.accent
+        } else if self.source_hovered {
+            theme.border_strong
+        } else {
+            theme.border
+        };
+        let mut frame_style = Style::column()
+            .w(exact_frame_w)
+            .min_w(0)
+            .h(box_h)
+            .p(frame_pad)
+            .rounded(theme.radius)
+            .bg(theme.surface)
+            .border(1, frame_border);
+        if self.source_focused {
+            frame_style = frame_style.ring(3, theme.ring);
+        }
+
         ui.column()
             .w_fill()
             .px(hpad)
@@ -2801,10 +2975,32 @@ impl HelioApp {
             .pb(12)
             .gap(10)
             .children(|ui| {
-                ui.textarea(&mut self.source)
-                    .multiline(3)
-                    .w_fill()
-                    .placeholder("输入或粘贴原文，或在任意应用中按 ⌥D 划词抓取…");
+                ui.container(frame_style).children(|ui| {
+                    ui.scroll().fill().children(|ui| {
+                        ui.container(Style::column().w(inner_w).h(clip_h).overflow_hidden())
+                            .children(|ui| {
+                                ui.container(
+                                    Style::column()
+                                        .w(inner_w + 6.0)
+                                        .offset(-3.0, -3.0),
+                                )
+                                .children(|ui| {
+                                    let resp = ui
+                                        .textarea(&mut self.source)
+                                        .multiline(inner_rows)
+                                        .w_fill()
+                                        .placeholder("输入或粘贴原文，或在任意应用中按 ⌥D 划词抓取…")
+                                        .response();
+                                    self.source_focused = resp.focused();
+                                    self.source_hovered = resp.hovered();
+                                    if resp.rect().h > 10.0 {
+                                        self.source_textarea_h = resp.rect().h;
+                                        self.source_textarea_rows = inner_rows;
+                                    }
+                                });
+                            });
+                    });
+                });
 
                 if self.constraints_open {
                     ui.column().w_fill().gap(6).children(|ui| {
@@ -2840,16 +3036,20 @@ impl HelioApp {
                     {
                         self.handle_smart_clipboard();
                     }
+                    let src_busy = self.is_tts_busy(TtsTarget::Source);
                     if ui
                         .button("朗读")
                         .icon(IconName::Volume)
                         .icon_only()
                         .ghost()
                         .small()
-                        .tooltip("朗读原文")
+                        .loading(src_busy)
+                        .tooltip(self.tts_tooltip("原文"))
                         .clicked()
                     {
-                        self.speak(&self.source);
+                        let src_text = self.source.clone();
+                        let hint = self.source_lang_hint();
+                        self.speak_target(TtsTarget::Source, &src_text, hint);
                     }
                     if ui
                         .button("清空")
@@ -2900,6 +3100,11 @@ impl HelioApp {
 
                     ui.spacer();
 
+                    if self.is_tts_busy(TtsTarget::Source) && !self.tts_status.is_empty() && !narrow
+                    {
+                        ui.badge(&self.tts_status);
+                    }
+
                     self.render_engine_switcher_btn(ui, narrow, true);
 
                     let go_btn = ui
@@ -2943,16 +3148,23 @@ impl HelioApp {
                         }
                         ui.spacer();
                         if !self.result.trim().is_empty() {
+                            let res_busy = self.is_tts_busy(TtsTarget::Result);
+                            if res_busy && !self.tts_status.is_empty() {
+                                ui.text(&self.tts_status).text_sm().muted();
+                            }
                             if ui
                                 .button("朗读译文")
                                 .icon(IconName::Volume)
                                 .icon_only()
                                 .ghost()
                                 .small()
-                                .tooltip("离线朗读译文")
+                                .loading(res_busy)
+                                .tooltip(self.tts_tooltip("译文"))
                                 .clicked()
                             {
-                                self.speak(&self.result);
+                                let res_text = self.result.clone();
+                                let tgt = self.target_lang;
+                                self.speak_target(TtsTarget::Result, &res_text, Some(tgt));
                             }
                             if ui
                                 .button("重新翻译")
@@ -3768,16 +3980,23 @@ impl HelioApp {
                                             ));
                                             action_handled = true;
                                         }
+                                        let hist_busy =
+                                            self.is_tts_busy(TtsTarget::HistoryItem(*orig_idx));
                                         if ui
                                             .button("朗读")
                                             .icon(IconName::Volume)
                                             .icon_only()
                                             .ghost()
                                             .small()
-                                            .tooltip("离线朗读原文")
+                                            .loading(hist_busy)
+                                            .tooltip(self.tts_tooltip("原文"))
                                             .clicked()
                                         {
-                                            self.speak(&item.source);
+                                            self.speak_target(
+                                                TtsTarget::HistoryItem(*orig_idx),
+                                                &item.source,
+                                                None,
+                                            );
                                             action_handled = true;
                                         }
                                         if ui
@@ -3948,16 +4167,23 @@ impl HelioApp {
                                             ui.text(&item.reading).text_sm().muted();
                                         }
                                         ui.spacer();
+                                        let vocab_busy =
+                                            self.is_tts_busy(TtsTarget::VocabItem(*orig_idx));
                                         if ui
                                             .button("朗读")
                                             .icon(IconName::Volume)
                                             .icon_only()
                                             .ghost()
                                             .small()
-                                            .tooltip("离线朗读")
+                                            .loading(vocab_busy)
+                                            .tooltip(self.tts_tooltip(""))
                                             .clicked()
                                         {
-                                            self.speak(&item.word);
+                                            self.speak_target(
+                                                TtsTarget::VocabItem(*orig_idx),
+                                                &item.word,
+                                                None,
+                                            );
                                             action_handled = true;
                                         }
                                         if ui
@@ -4275,13 +4501,358 @@ impl HelioApp {
                                     ui.text(format!("{:.0} 词/分", self.config.tts_rate))
                                         .text_sm()
                                         .muted();
+                                    let en_busy = self.is_tts_busy(TtsTarget::SettingsPreviewEn);
                                     if ui
-                                        .button("试听")
+                                        .button("试听英文")
                                         .icon(IconName::Volume)
+                                        .small()
+                                        .loading(en_busy)
+                                        .clicked()
+                                    {
+                                        self.speak_target(
+                                            TtsTarget::SettingsPreviewEn,
+                                            "Helio translates effortlessly across platforms.",
+                                            Some(LangCode::En),
+                                        );
+                                    }
+                                    let zh_busy = self.is_tts_busy(TtsTarget::SettingsPreviewZh);
+                                    if ui
+                                        .button("试听中文")
+                                        .icon(IconName::Volume)
+                                        .ghost()
+                                        .small()
+                                        .loading(zh_busy)
+                                        .clicked()
+                                    {
+                                        self.speak_target(
+                                            TtsTarget::SettingsPreviewZh,
+                                            "你好，这是 Helio 跨平台语音朗读测试。",
+                                            Some(LangCode::Zh),
+                                        );
+                                    }
+                                });
+                                if (self.is_tts_busy(TtsTarget::SettingsPreviewEn)
+                                    || self.is_tts_busy(TtsTarget::SettingsPreviewZh))
+                                    && !self.tts_status.is_empty()
+                                {
+                                    ui.text(&self.tts_status).text_sm().muted();
+                                }
+                            }
+                            if self.config.tts_provider == TtsProvider::FishAudio {
+                                ui.text("使用 Fish Audio 官方 REST 接口（POST /v1/tts），支持多语种拟真语音与自定义克隆音色。")
+                                    .text_sm()
+                                    .muted();
+                                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                                    ui.row().w(108).children(|ui| {
+                                        ui.text("Fish API Key").text_sm();
+                                    });
+                                    if ui
+                                        .text_input(&mut self.config.fish_api_key)
+                                        .w_fill()
+                                        .small()
+                                        .password()
+                                        .placeholder("粘贴你的 Fish Audio API Key")
+                                        .changed()
+                                    {
+                                        config_dirty = true;
+                                    }
+                                });
+                                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                                    ui.row().w(108).children(|ui| {
+                                        ui.text("语音模型").text_sm();
+                                    });
+                                    if ui
+                                        .text_input(&mut self.config.fish_model)
+                                        .w_fill()
+                                        .small()
+                                        .placeholder(tts::FISH_AUDIO_DEFAULT_MODEL)
+                                        .changed()
+                                    {
+                                        config_dirty = true;
+                                    }
+                                });
+                                let cur_fish_model = if self.config.fish_model.trim().is_empty() {
+                                    tts::FISH_AUDIO_DEFAULT_MODEL.to_string()
+                                } else {
+                                    self.config.fish_model.trim().to_string()
+                                };
+                                ui.flow().w_fill().gap(6).children(|ui| {
+                                    for &m in tts::FISH_AUDIO_PRESET_MODELS.iter() {
+                                        let active = cur_fish_model == m;
+                                        let label = if m == tts::FISH_AUDIO_DEFAULT_MODEL {
+                                            format!("{m}（推荐）")
+                                        } else {
+                                            m.to_string()
+                                        };
+                                        let btn = if active {
+                                            ui.button(label).primary().small()
+                                        } else {
+                                            ui.button(label).small()
+                                        };
+                                        if btn.clicked() {
+                                            self.config.fish_model = m.to_string();
+                                            config_dirty = true;
+                                        }
+                                    }
+                                });
+                                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                                    ui.row().w(108).children(|ui| {
+                                        ui.text("默认音色 ID").text_sm();
+                                    });
+                                    if ui
+                                        .text_input(&mut self.config.fish_reference_id)
+                                        .w_fill()
+                                        .small()
+                                        .placeholder("所有语种共用的默认音色 ID 或 fish.audio/m/... 链接（留空用官方默认）")
+                                        .changed()
+                                    {
+                                        config_dirty = true;
+                                    }
+                                });
+                                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                                    ui.row().w(108).children(|ui| {
+                                        ui.text("API 端点（可选）").text_sm();
+                                    });
+                                    if ui
+                                        .text_input(&mut self.config.fish_api_base)
+                                        .w_fill()
+                                        .small()
+                                        .placeholder("留空默认 https://api.fish.audio（支持自定义反代）")
+                                        .changed()
+                                    {
+                                        config_dirty = true;
+                                    }
+                                });
+                                ui.row().pt(2).gap(8).items_center().children(|ui| {
+                                    if ui
+                                        .button("获取 Fish API Key ↗")
+                                        .icon(IconName::ExternalLink)
                                         .small()
                                         .clicked()
                                     {
-                                        self.speak("Helio translates effortlessly across platforms.");
+                                        macos::open_url(tts::FISH_AUDIO_KEYS_URL);
+                                    }
+                                    if ui
+                                        .button("浏览 Fish 音色库 ↗")
+                                        .icon(IconName::ExternalLink)
+                                        .ghost()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        macos::open_url(tts::FISH_AUDIO_VOICES_URL);
+                                    }
+                                });
+                            }
+                            if self.config.tts_provider == TtsProvider::QwenTts {
+                                let is_token_plan_tts = self
+                                    .config
+                                    .qwen_tts_api_base
+                                    .to_ascii_lowercase()
+                                    .contains("maas.aliyuncs.com")
+                                    || self
+                                        .config
+                                        .qwen_tts_model
+                                        .trim()
+                                        .to_ascii_lowercase()
+                                        .starts_with("qwen-audio-");
+                                ui.text("支持阿里云百炼标准 DashScope（qwen3-tts-flash）与 Token Plan（qwen-audio-3.0-tts-plus）。")
+                                    .text_sm()
+                                    .muted();
+                                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                                    ui.row().w(108).children(|ui| {
+                                        ui.text("百炼 API Key").text_sm();
+                                    });
+                                    if ui
+                                        .text_input(&mut self.config.qwen_tts_api_key)
+                                        .w_fill()
+                                        .small()
+                                        .password()
+                                        .placeholder("填百炼 Key（若选 Token Plan 且下方翻译已填 Key 可留空自动复用）")
+                                        .changed()
+                                    {
+                                        config_dirty = true;
+                                    }
+                                });
+                                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                                    ui.row().w(108).children(|ui| {
+                                        ui.text("语音模型").text_sm();
+                                    });
+                                    let model_ph = if is_token_plan_tts {
+                                        tts::QWEN_TOKEN_PLAN_DEFAULT_MODEL
+                                    } else {
+                                        tts::QWEN_TTS_DEFAULT_MODEL
+                                    };
+                                    if ui
+                                        .text_input(&mut self.config.qwen_tts_model)
+                                        .w_fill()
+                                        .small()
+                                        .placeholder(model_ph)
+                                        .changed()
+                                    {
+                                        config_dirty = true;
+                                    }
+                                });
+                                let cur_qwen_model = if self.config.qwen_tts_model.trim().is_empty() {
+                                    if is_token_plan_tts {
+                                        tts::QWEN_TOKEN_PLAN_DEFAULT_MODEL.to_string()
+                                    } else {
+                                        tts::QWEN_TTS_DEFAULT_MODEL.to_string()
+                                    }
+                                } else {
+                                    self.config.qwen_tts_model.trim().to_string()
+                                };
+                                let model_presets: &[&str] = if is_token_plan_tts {
+                                    &tts::QWEN_TOKEN_PLAN_PRESET_MODELS
+                                } else {
+                                    &tts::QWEN_TTS_PRESET_MODELS
+                                };
+                                let default_m = if is_token_plan_tts {
+                                    tts::QWEN_TOKEN_PLAN_DEFAULT_MODEL
+                                } else {
+                                    tts::QWEN_TTS_DEFAULT_MODEL
+                                };
+                                ui.flow().w_fill().gap(6).children(|ui| {
+                                    for &m in model_presets {
+                                        let active = cur_qwen_model == m;
+                                        let label = if m == default_m {
+                                            format!("{m}（推荐）")
+                                        } else {
+                                            m.to_string()
+                                        };
+                                        let btn = if active {
+                                            ui.button(label).primary().small()
+                                        } else {
+                                            ui.button(label).small()
+                                        };
+                                        if btn.clicked() {
+                                            self.config.qwen_tts_model = m.to_string();
+                                            config_dirty = true;
+                                        }
+                                    }
+                                });
+                                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                                    ui.row().w(108).children(|ui| {
+                                        ui.text("默认音色").text_sm();
+                                    });
+                                    let voice_ph = if is_token_plan_tts {
+                                        tts::QWEN_TOKEN_PLAN_DEFAULT_VOICE
+                                    } else {
+                                        tts::QWEN_TTS_DEFAULT_VOICE
+                                    };
+                                    if ui
+                                        .text_input(&mut self.config.qwen_tts_voice)
+                                        .w_fill()
+                                        .small()
+                                        .placeholder(voice_ph)
+                                        .changed()
+                                    {
+                                        config_dirty = true;
+                                    }
+                                });
+                                let cur_qwen_voice = if self.config.qwen_tts_voice.trim().is_empty() {
+                                    if is_token_plan_tts {
+                                        tts::QWEN_TOKEN_PLAN_DEFAULT_VOICE.to_string()
+                                    } else {
+                                        tts::QWEN_TTS_DEFAULT_VOICE.to_string()
+                                    }
+                                } else {
+                                    self.config.qwen_tts_voice.trim().to_string()
+                                };
+                                let voice_presets: &[(&str, &str)] = if is_token_plan_tts {
+                                    &tts::QWEN_TOKEN_PLAN_PRESET_VOICES
+                                } else {
+                                    &tts::QWEN_TTS_PRESET_VOICES
+                                };
+                                ui.flow().w_fill().gap(6).children(|ui| {
+                                    for &(v_id, v_label) in voice_presets {
+                                        let active = cur_qwen_voice == v_id;
+                                        let btn = if active {
+                                            ui.button(v_label).primary().small()
+                                        } else {
+                                            ui.button(v_label).small()
+                                        };
+                                        if btn.clicked() {
+                                            self.config.qwen_tts_voice = v_id.to_string();
+                                            config_dirty = true;
+                                        }
+                                    }
+                                });
+                                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                                    ui.row().w(108).children(|ui| {
+                                        ui.text("地域 / 端点").text_sm();
+                                    });
+                                    if ui
+                                        .text_input(&mut self.config.qwen_tts_api_base)
+                                        .w_fill()
+                                        .small()
+                                        .placeholder("留空默认北京 https://dashscope.aliyuncs.com")
+                                        .changed()
+                                    {
+                                        config_dirty = true;
+                                    }
+                                });
+                                ui.flow().w_fill().pt(2).gap(6).children(|ui| {
+                                    let low_base = self.config.qwen_tts_api_base.to_ascii_lowercase();
+                                    let is_tp_cn = low_base.contains("token-plan.cn-beijing");
+                                    let is_tp_intl = low_base.contains("token-plan.ap-southeast-1");
+                                    let is_ds_intl = low_base.contains("dashscope-intl");
+                                    let is_ds_cn = !is_tp_cn && !is_tp_intl && !is_ds_intl;
+
+                                    let presets = [
+                                        (is_ds_cn, "DashScope 北京", tts::QWEN_TTS_DEFAULT_BASE, false),
+                                        (is_ds_intl, "DashScope 新加坡", tts::QWEN_TTS_INTL_BASE, false),
+                                        (is_tp_cn, "Token Plan 北京", tts::QWEN_TTS_TOKEN_PLAN_CN_BASE, true),
+                                        (is_tp_intl, "Token Plan 新加坡", tts::QWEN_TTS_TOKEN_PLAN_INTL_BASE, true),
+                                    ];
+                                    for (active, label, url, is_tp) in presets {
+                                        let btn = if active {
+                                            ui.button(label).primary().small()
+                                        } else {
+                                            ui.button(label).small()
+                                        };
+                                        if btn.clicked() {
+                                            self.config.qwen_tts_api_base = url.to_string();
+                                            if is_tp {
+                                                self.config.qwen_tts_model =
+                                                    tts::QWEN_TOKEN_PLAN_DEFAULT_MODEL.to_string();
+                                                let v = self.config.qwen_tts_voice.trim().to_ascii_lowercase();
+                                                if v.is_empty()
+                                                    || matches!(
+                                                        v.as_str(),
+                                                        "cherry" | "ethan" | "serena" | "chelsie" | "jennifer" | "ryan" | "ono_anna" | "sohee"
+                                                    )
+                                                {
+                                                    self.config.qwen_tts_voice =
+                                                        tts::QWEN_TOKEN_PLAN_DEFAULT_VOICE.to_string();
+                                                }
+                                            } else {
+                                                if self
+                                                    .config
+                                                    .qwen_tts_model
+                                                    .trim()
+                                                    .to_ascii_lowercase()
+                                                    .starts_with("qwen-audio-")
+                                                {
+                                                    self.config.qwen_tts_model =
+                                                        tts::QWEN_TTS_DEFAULT_MODEL.to_string();
+                                                }
+                                                let v = self.config.qwen_tts_voice.trim().to_ascii_lowercase();
+                                                if v.is_empty() || v.starts_with("long") || v.starts_with("loong") {
+                                                    self.config.qwen_tts_voice =
+                                                        tts::QWEN_TTS_DEFAULT_VOICE.to_string();
+                                                }
+                                            }
+                                            config_dirty = true;
+                                        }
+                                    }
+                                    if ui
+                                        .button("获取百炼 API Key ↗")
+                                        .icon(IconName::ExternalLink)
+                                        .ghost()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        macos::open_url(tts::QWEN_TTS_KEYS_URL);
                                     }
                                 });
                             }
@@ -4338,6 +4909,153 @@ impl HelioApp {
                                         config_dirty = true;
                                     }
                                 });
+                            }
+                            if matches!(
+                                self.config.tts_provider,
+                                TtsProvider::FishAudio
+                                    | TtsProvider::QwenTts
+                                    | TtsProvider::OpenAiApi
+                            ) {
+                                ui.separator();
+                                ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                    ui.text("启用云端 TTS 的语种").text_sm().font_semibold();
+                                    ui.spacer();
+                                    if ui.button("全选").ghost().small().clicked() {
+                                        self.config.tts_cloud_langs = TTS_SUPPORTED_LANGS
+                                            .iter()
+                                            .map(|(k, _)| (*k).to_string())
+                                            .collect();
+                                        config_dirty = true;
+                                    }
+                                    if ui.button("仅外语").ghost().small().clicked() {
+                                        self.config.tts_cloud_langs = TTS_SUPPORTED_LANGS
+                                            .iter()
+                                            .filter(|(k, _)| *k != "zh")
+                                            .map(|(k, _)| (*k).to_string())
+                                            .collect();
+                                        config_dirty = true;
+                                    }
+                                });
+                                ui.flow().w_fill().gap(6).children(|ui| {
+                                    for &(l_key, l_name) in TTS_SUPPORTED_LANGS.iter() {
+                                        let enabled = self.config.is_cloud_tts_lang_enabled(l_key);
+                                        let label = if enabled {
+                                            format!("{l_name} ✓")
+                                        } else {
+                                            l_name.to_string()
+                                        };
+                                        let btn = if enabled {
+                                            ui.button(label).primary().small()
+                                        } else {
+                                            ui.button(label).small()
+                                        };
+                                        if btn.clicked() {
+                                            self.config.toggle_cloud_tts_lang(l_key);
+                                            config_dirty = true;
+                                        }
+                                    }
+                                });
+                                if ui
+                                    .switch(
+                                        &mut self.config.tts_fallback_offline,
+                                        "未选语种自动回退系统离线朗读（本机无对应离线语音时提示无法朗读）",
+                                    )
+                                    .changed()
+                                {
+                                    config_dirty = true;
+                                }
+                                let pkey = match self.config.tts_provider {
+                                    TtsProvider::FishAudio => "fish",
+                                    TtsProvider::QwenTts => "qwen",
+                                    _ => "openai",
+                                };
+                                let enabled_langs: Vec<(&str, &str)> = TTS_SUPPORTED_LANGS
+                                    .iter()
+                                    .copied()
+                                    .filter(|(k, _)| self.config.is_cloud_tts_lang_enabled(k))
+                                    .collect();
+                                if enabled_langs.is_empty() {
+                                    ui.text("当前未勾选任何云端语种，朗读将按上方策略回退离线或提示无法朗读。")
+                                        .text_sm()
+                                        .muted();
+                                } else {
+                                    let override_count = enabled_langs
+                                        .iter()
+                                        .filter(|(k, _)| {
+                                            self.config.tts_lang_voice(pkey, k).is_some()
+                                        })
+                                        .count();
+                                    let toggle_label = if self.tts_lang_voices_open {
+                                        String::from("收起分语种单独音色 ▲")
+                                    } else if override_count > 0 {
+                                        format!(
+                                            "分语种单独覆盖音色（已单独配置 {override_count} 个，其余沿用上方默认音色）▼"
+                                        )
+                                    } else {
+                                        String::from(
+                                            "高级：为不同语种单独指定音色（默认全部共用上方默认音色）▼",
+                                        )
+                                    };
+                                    ui.row().w_fill().items_center().children(|ui| {
+                                        if ui.button(toggle_label).ghost().small().clicked() {
+                                            self.tts_lang_voices_open = !self.tts_lang_voices_open;
+                                        }
+                                    });
+                                    if self.tts_lang_voices_open {
+                                        let is_tp_qwen = self.config.tts_provider
+                                            == TtsProvider::QwenTts
+                                            && tts::is_qwen_token_plan_mode(
+                                                &self.config.qwen_tts_api_base,
+                                                &self.config.qwen_tts_model,
+                                            );
+                                        for row_langs in enabled_langs.chunks(3) {
+                                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                                for &(l_key, l_name) in row_langs {
+                                                    let ph = match (
+                                                        self.config.tts_provider,
+                                                        is_tp_qwen,
+                                                        l_key,
+                                                    ) {
+                                                        (TtsProvider::FishAudio, _, _) => {
+                                                            format!("留空复用默认 · {l_name} ID")
+                                                        }
+                                                        (TtsProvider::QwenTts, true, _) => {
+                                                            String::from("如 longanlingxin / longanlufeng")
+                                                        }
+                                                        (TtsProvider::QwenTts, false, "en") => {
+                                                            String::from("如 Jennifer / Ryan")
+                                                        }
+                                                        (TtsProvider::QwenTts, false, "ja") => {
+                                                            String::from("如 Ono_Anna")
+                                                        }
+                                                        (TtsProvider::QwenTts, false, "ko") => {
+                                                            String::from("如 Sohee")
+                                                        }
+                                                        (TtsProvider::QwenTts, false, _) => {
+                                                            String::from("如 Cherry / Ethan")
+                                                        }
+                                                        (_, _, "en") => String::from("如 nova"),
+                                                        (_, _, "ja") => String::from("如 shimmer"),
+                                                        _ => String::from("如 alloy"),
+                                                    };
+                                                    ui.text(l_name).text_sm().muted();
+                                                    if ui
+                                                        .text_input(
+                                                            self.config
+                                                                .tts_lang_voice_mut(pkey, l_key),
+                                                        )
+                                                        .w_fill()
+                                                        .small()
+                                                        .placeholder(ph)
+                                                        .changed()
+                                                    {
+                                                        config_dirty = true;
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    }
+                                }
                             }
                         });
 
@@ -5174,16 +5892,20 @@ impl HelioApp {
                             .children(|ui| {
                                 ui.text(&preview).text_sm().muted().truncate();
                                 ui.spacer();
+                                let compact_src_busy = self.is_tts_busy(TtsTarget::Source);
                                 if ui
                                     .button("朗读原文")
                                     .icon(IconName::Volume)
                                     .icon_only()
                                     .ghost()
                                     .small()
-                                    .tooltip("离线朗读原文")
+                                    .loading(compact_src_busy)
+                                    .tooltip(self.tts_tooltip("原文"))
                                     .clicked()
                                 {
-                                    self.speak(&self.source);
+                                    let src_text = self.source.clone();
+                                    let hint = self.source_lang_hint();
+                                    self.speak_target(TtsTarget::Source, &src_text, hint);
                                 }
                             });
                     }
@@ -5223,17 +5945,26 @@ impl HelioApp {
                     }
 
                     if !self.result.trim().is_empty() {
+                        let compact_res_busy = self.is_tts_busy(TtsTarget::Result);
                         if ui
                             .button("朗读译文")
                             .icon(IconName::Volume)
                             .icon_only()
                             .ghost()
                             .small()
-                            .tooltip("离线朗读译文")
+                            .loading(compact_res_busy)
+                            .tooltip(self.tts_tooltip("译文"))
                             .clicked()
                         {
-                            self.speak(&self.result);
+                            let res_text = self.result.clone();
+                            let tgt = self.target_lang;
+                            self.speak_target(TtsTarget::Result, &res_text, Some(tgt));
                         }
+                    }
+                    if (self.is_tts_busy(TtsTarget::Source) || self.is_tts_busy(TtsTarget::Result))
+                        && !self.tts_status.is_empty()
+                    {
+                        ui.text(&self.tts_status).text_sm().muted().truncate();
                     }
 
                     if ui

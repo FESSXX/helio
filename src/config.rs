@@ -6,13 +6,14 @@ use std::path::PathBuf;
 use crate::app::{DisplayMode, TranslateStyle};
 use crate::theme::{Density, PaletteId};
 use crate::translate::{
-    DEFAULT_API_BASE, GEMINI_API_BASE, GEMINI_DEFAULT_MODEL, GEMINI_FREE_MODELS, GEMINI_KEYS_URL,
-    GOOGLE_FREE_API_BASE, GROQ_API_BASE, GROQ_DEFAULT_MODEL, GROQ_FREE_MODELS, GROQ_KEYS_URL,
-    MODELSCOPE_API_BASE, MODELSCOPE_DEFAULT_MODEL, MODELSCOPE_FREE_MODELS, MODELSCOPE_KEYS_URL,
-    MYMEMORY_FREE_API_BASE, ModelChoice, OPENROUTER_API_BASE, OPENROUTER_DEFAULT_MODEL,
-    OPENROUTER_FREE_MODELS, OPENROUTER_KEYS_URL, SILICONFLOW_API_BASE, SILICONFLOW_DEFAULT_MODEL,
-    SILICONFLOW_FREE_MODELS, SILICONFLOW_KEYS_URL, ZHIPU_API_BASE, ZHIPU_API_KEYS_URL,
-    ZHIPU_DEFAULT_TEXT_MODEL, ZHIPU_FREE_MODELS,
+    BAILIAN_TOKEN_PLAN_API_BASE, BAILIAN_TOKEN_PLAN_DEFAULT_MODEL, BAILIAN_TOKEN_PLAN_KEYS_URL,
+    BAILIAN_TOKEN_PLAN_MODELS, DEFAULT_API_BASE, GEMINI_API_BASE, GEMINI_DEFAULT_MODEL,
+    GEMINI_FREE_MODELS, GEMINI_KEYS_URL, GOOGLE_FREE_API_BASE, GROQ_API_BASE, GROQ_DEFAULT_MODEL,
+    GROQ_FREE_MODELS, GROQ_KEYS_URL, MODELSCOPE_API_BASE, MODELSCOPE_DEFAULT_MODEL,
+    MODELSCOPE_FREE_MODELS, MODELSCOPE_KEYS_URL, MYMEMORY_FREE_API_BASE, ModelChoice,
+    OPENROUTER_API_BASE, OPENROUTER_DEFAULT_MODEL, OPENROUTER_FREE_MODELS, OPENROUTER_KEYS_URL,
+    SILICONFLOW_API_BASE, SILICONFLOW_DEFAULT_MODEL, SILICONFLOW_FREE_MODELS, SILICONFLOW_KEYS_URL,
+    ZHIPU_API_BASE, ZHIPU_API_KEYS_URL, ZHIPU_DEFAULT_TEXT_MODEL, ZHIPU_FREE_MODELS,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -22,10 +23,11 @@ pub enum TranslateProvider {
     BilibiliIndex,
     GoogleFree,
     MyMemoryFree,
-    // --- Free Tier · Own API Key Required (with quick-jump link) ---
+    // --- Free Tier / Subscription Plans · Own API Key Required (with quick-jump link) ---
     ZhipuFree,
     SiliconFlowFree,
     ModelScopeFree,
+    BailianTokenPlan,
     GroqFree,
     GeminiFree,
     OpenRouterFree,
@@ -40,10 +42,11 @@ impl TranslateProvider {
         (TranslateProvider::MyMemoryFree, "MyMemory"),
     ];
 
-    pub const FREE_KEY_GROUP: [(TranslateProvider, &'static str); 6] = [
+    pub const FREE_KEY_GROUP: [(TranslateProvider, &'static str); 7] = [
         (TranslateProvider::ZhipuFree, "智谱 BigModel"),
         (TranslateProvider::SiliconFlowFree, "硅基流动"),
         (TranslateProvider::ModelScopeFree, "魔搭 ModelScope"),
+        (TranslateProvider::BailianTokenPlan, "百炼 Token Plan"),
         (TranslateProvider::GroqFree, "Groq LPU"),
         (TranslateProvider::GeminiFree, "Google Gemini"),
         (TranslateProvider::OpenRouterFree, "OpenRouter"),
@@ -57,6 +60,7 @@ impl TranslateProvider {
             Self::ZhipuFree => "智谱 BigModel",
             Self::SiliconFlowFree => "硅基流动 SiliconFlow",
             Self::ModelScopeFree => "魔搭 ModelScope",
+            Self::BailianTokenPlan => "百炼 Token Plan",
             Self::GroqFree => "Groq LPU",
             Self::GeminiFree => "Google Gemini",
             Self::OpenRouterFree => "OpenRouter",
@@ -72,6 +76,7 @@ impl TranslateProvider {
             Self::ZhipuFree => "zhipu",
             Self::SiliconFlowFree => "siliconflow",
             Self::ModelScopeFree => "modelscope",
+            Self::BailianTokenPlan => "bailian_token_plan",
             Self::GroqFree => "groq",
             Self::GeminiFree => "gemini",
             Self::OpenRouterFree => "openrouter",
@@ -89,6 +94,7 @@ impl TranslateProvider {
             Self::ZhipuFree
                 | Self::SiliconFlowFree
                 | Self::ModelScopeFree
+                | Self::BailianTokenPlan
                 | Self::GroqFree
                 | Self::GeminiFree
                 | Self::OpenRouterFree
@@ -103,6 +109,7 @@ impl TranslateProvider {
             Self::ZhipuFree => ZHIPU_API_BASE,
             Self::SiliconFlowFree => SILICONFLOW_API_BASE,
             Self::ModelScopeFree => MODELSCOPE_API_BASE,
+            Self::BailianTokenPlan => BAILIAN_TOKEN_PLAN_API_BASE,
             Self::GroqFree => GROQ_API_BASE,
             Self::GeminiFree => GEMINI_API_BASE,
             Self::OpenRouterFree => OPENROUTER_API_BASE,
@@ -115,6 +122,7 @@ impl TranslateProvider {
             Self::ZhipuFree => ZHIPU_DEFAULT_TEXT_MODEL,
             Self::SiliconFlowFree => SILICONFLOW_DEFAULT_MODEL,
             Self::ModelScopeFree => MODELSCOPE_DEFAULT_MODEL,
+            Self::BailianTokenPlan => BAILIAN_TOKEN_PLAN_DEFAULT_MODEL,
             Self::GroqFree => GROQ_DEFAULT_MODEL,
             Self::GeminiFree => GEMINI_DEFAULT_MODEL,
             Self::OpenRouterFree => OPENROUTER_DEFAULT_MODEL,
@@ -127,6 +135,7 @@ impl TranslateProvider {
             Self::ZhipuFree => &ZHIPU_FREE_MODELS,
             Self::SiliconFlowFree => &SILICONFLOW_FREE_MODELS,
             Self::ModelScopeFree => &MODELSCOPE_FREE_MODELS,
+            Self::BailianTokenPlan => &BAILIAN_TOKEN_PLAN_MODELS,
             Self::GroqFree => &GROQ_FREE_MODELS,
             Self::GeminiFree => &GEMINI_FREE_MODELS,
             Self::OpenRouterFree => &OPENROUTER_FREE_MODELS,
@@ -139,6 +148,7 @@ impl TranslateProvider {
             Self::ZhipuFree => Some(ZHIPU_API_KEYS_URL),
             Self::SiliconFlowFree => Some(SILICONFLOW_KEYS_URL),
             Self::ModelScopeFree => Some(MODELSCOPE_KEYS_URL),
+            Self::BailianTokenPlan => Some(BAILIAN_TOKEN_PLAN_KEYS_URL),
             Self::GroqFree => Some(GROQ_KEYS_URL),
             Self::GeminiFree => Some(GEMINI_KEYS_URL),
             Self::OpenRouterFree => Some(OPENROUTER_KEYS_URL),
@@ -166,6 +176,9 @@ impl TranslateProvider {
             Self::ModelScopeFree => {
                 "免费 · 需自备 Key（阿里魔搭社区实名后每日约 2,000 次免费调用，可用 Qwen2.5-72B / DeepSeek-V3）"
             }
+            Self::BailianTokenPlan => {
+                "阿里云百炼 Token Plan 订阅套餐（北京 MaaS 端点，支持 Qwen3.8-Flash / Qwen3.7-Plus / Qwen4-Max；同 Key 可直接复用于 Qwen-TTS）"
+            }
             Self::GroqFree => {
                 "免费 · 需自备 Key（Groq LPU 超高速 300+ tok/s，无需绑卡，每日最高 14,400 次免费请求）"
             }
@@ -182,16 +195,29 @@ impl TranslateProvider {
     }
 }
 
+pub const TTS_SUPPORTED_LANGS: [(&str, &str); 6] = [
+    ("zh", "中文"),
+    ("en", "英语"),
+    ("ja", "日语"),
+    ("ko", "韩语"),
+    ("fr", "法语"),
+    ("de", "德语"),
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TtsProvider {
     System,
+    FishAudio,
+    QwenTts,
     OpenAiApi,
     Disabled,
 }
 
 impl TtsProvider {
-    pub const ALL: [(TtsProvider, &'static str); 3] = [
+    pub const ALL: [(TtsProvider, &'static str); 5] = [
         (TtsProvider::System, "系统原生离线（macOS / Win / Linux）"),
+        (TtsProvider::FishAudio, "Fish Audio（拟真多语种 / 音色克隆）"),
+        (TtsProvider::QwenTts, "通义千问 Qwen-TTS（百炼 DashScope）"),
         (TtsProvider::OpenAiApi, "OpenAI 兼容 TTS 接口（跨平台）"),
         (TtsProvider::Disabled, "关闭语音朗读"),
     ];
@@ -234,6 +260,18 @@ pub struct AppConfig {
     pub tts_api_key: String,
     pub tts_model: String,
     pub tts_voice: String,
+    pub fish_api_base: String,
+    pub fish_api_key: String,
+    pub fish_model: String,
+    pub fish_reference_id: String,
+    pub qwen_tts_api_base: String,
+    pub qwen_tts_api_key: String,
+    pub qwen_tts_model: String,
+    pub qwen_tts_voice: String,
+    pub tts_cloud_foreign_only: bool,
+    pub tts_cloud_langs: Vec<String>,
+    pub tts_fallback_offline: bool,
+    pub tts_lang_voices: BTreeMap<String, String>,
     pub ocr_provider: OcrProvider,
     pub ocr_api_base: String,
     pub ocr_api_key: String,
@@ -277,6 +315,21 @@ impl Default for AppConfig {
             tts_api_key: String::new(),
             tts_model: String::from("tts-1"),
             tts_voice: String::from("alloy"),
+            fish_api_base: String::new(),
+            fish_api_key: String::new(),
+            fish_model: String::from("s3-pro"),
+            fish_reference_id: String::new(),
+            qwen_tts_api_base: String::new(),
+            qwen_tts_api_key: String::new(),
+            qwen_tts_model: String::from("qwen3-tts-flash"),
+            qwen_tts_voice: String::from("Cherry"),
+            tts_cloud_foreign_only: false,
+            tts_cloud_langs: TTS_SUPPORTED_LANGS
+                .iter()
+                .map(|(k, _)| (*k).to_string())
+                .collect(),
+            tts_fallback_offline: true,
+            tts_lang_voices: BTreeMap::new(),
             ocr_provider: OcrProvider::Auto,
             ocr_api_base: String::new(),
             ocr_api_key: String::new(),
@@ -320,10 +373,16 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
-        Self::path()
+        let mut cfg = Self::path()
             .and_then(|p| fs::read_to_string(p).ok())
             .and_then(|raw| serde_json::from_str::<AppConfig>(&raw).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // Seamless one-time migration from legacy `tts_cloud_foreign_only` switch
+        if cfg.tts_cloud_foreign_only {
+            cfg.tts_cloud_langs.retain(|k| k != "zh");
+            cfg.tts_cloud_foreign_only = false;
+        }
+        cfg
     }
 
     pub fn save(&self) {
@@ -387,6 +446,32 @@ impl AppConfig {
                 .provider_models
                 .entry(p.storage_key().to_string())
                 .or_insert_with(|| p.default_model().to_string()),
+        }
+    }
+
+    pub fn tts_lang_voice(&self, provider_key: &str, lang_key: &str) -> Option<String> {
+        let key = format!("{provider_key}:{lang_key}");
+        self.tts_lang_voices
+            .get(&key)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn tts_lang_voice_mut(&mut self, provider_key: &str, lang_key: &str) -> &mut String {
+        self.tts_lang_voices
+            .entry(format!("{provider_key}:{lang_key}"))
+            .or_default()
+    }
+
+    pub fn is_cloud_tts_lang_enabled(&self, lang_key: &str) -> bool {
+        self.tts_cloud_langs.iter().any(|k| k == lang_key)
+    }
+
+    pub fn toggle_cloud_tts_lang(&mut self, lang_key: &str) {
+        if let Some(pos) = self.tts_cloud_langs.iter().position(|k| k == lang_key) {
+            self.tts_cloud_langs.remove(pos);
+        } else {
+            self.tts_cloud_langs.push(lang_key.to_string());
         }
     }
 
