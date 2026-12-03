@@ -492,6 +492,14 @@ final class RegionSnapper {
         self.windows = list
     }
 
+    /// Instant O(N) in-memory window hit (microseconds, safe to call on main thread for 0ms window tracking).
+    func windowLayer(at cgPt: CGPoint) -> (pid: pid_t, layer: SnapLayer)? {
+        guard let win = windows.first(where: { $0.frameCG.contains(cgPt) }) else {
+            return nil
+        }
+        return (win.pid, SnapLayer(frameCG: win.frameCG, label: win.appName))
+    }
+
     func layers(at cgPt: CGPoint) -> [SnapLayer] {
         guard let win = windows.first(where: { $0.frameCG.contains(cgPt) }) else {
             return []
@@ -727,10 +735,168 @@ func imageHasVisibleContent(_ cg: CGImage) -> Bool {
     return nonZero >= 4
 }
 
+final class FlippedContainerView: NSView {
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
+}
+
+/// Crisp GPU-backed floating pill label (zero upside-down text, zero CPU full-screen redraws).
+final class PillBadgeView: NSView {
+    private let label = NSTextField(labelWithString: "")
+    private var lastText: String = ""
+    private var padX: CGFloat = 8
+    private var padY: CGFloat = 4
+
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    init(font: NSFont, bgAlpha: CGFloat) {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor(calibratedWhite: 0.08, alpha: bgAlpha).cgColor
+        layer?.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.18).cgColor
+        layer?.borderWidth = 1.0
+        layer?.cornerRadius = 6.0
+
+        label.font = font
+        label.textColor = .white
+        label.backgroundColor = .clear
+        label.isBezeled = false
+        label.isEditable = false
+        label.isSelectable = false
+        label.lineBreakMode = .byClipping
+        addSubview(label)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    func update(text: String, origin: CGPoint, maxRight: CGFloat) {
+        if text != lastText {
+            lastText = text
+            label.stringValue = text
+            label.sizeToFit()
+            let w = ceil(label.frame.width) + padX * 2
+            let h = ceil(label.frame.height) + padY * 2
+            label.frame = CGRect(x: padX, y: padY, width: ceil(label.frame.width) + 2, height: ceil(label.frame.height))
+            frame.size = CGSize(width: w, height: h)
+        }
+        let clampedX = min(max(8, origin.x), max(8, maxRight - frame.width - 8))
+        frame.origin = CGPoint(x: clampedX, y: origin.y)
+        isHidden = false
+    }
+}
+
+/// Zero-bitmap 5-quad hardware GPU backdrop (4 solid dim CALayers + 1 bordered CALayer).
+/// Costs 0 bytes of bitmap backing store and 0ms CPU rasterization -> locked 120fps ProMotion!
+final class SnapBackdropView: NSView {
+    private let dimTop = CALayer()
+    private let dimBottom = CALayer()
+    private let dimLeft = CALayer()
+    private let dimRight = CALayer()
+    private let boxLayer = CALayer()
+    private var layersReady = false
+
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        setupLayers()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        setupLayers()
+    }
+
+    private func setupLayers() {
+        guard !layersReady, let root = self.layer else { return }
+        layersReady = true
+        let dimColor = NSColor(calibratedWhite: 0.0, alpha: 0.28).cgColor
+        let skyBlue = NSColor(srgbRed: 56/255, green: 146/255, blue: 240/255, alpha: 1.0).cgColor
+
+        for l in [dimTop, dimBottom, dimLeft, dimRight] {
+            l.backgroundColor = dimColor
+            root.addSublayer(l)
+        }
+        boxLayer.borderColor = skyBlue
+        boxLayer.borderWidth = 2.5
+        boxLayer.cornerRadius = 5.0
+        boxLayer.backgroundColor = NSColor(srgbRed: 56/255, green: 146/255, blue: 240/255, alpha: 0.06).cgColor
+        boxLayer.isHidden = true
+        root.addSublayer(boxLayer)
+
+        setCutout(nil, dimAlpha: 0.28, borderWidth: 2.5, cornerRadius: 5.0, fillAlpha: 0.06, duration: 0)
+    }
+
+    func setCutout(
+        _ rect: CGRect?,
+        dimAlpha: CGFloat,
+        borderWidth: CGFloat,
+        cornerRadius: CGFloat,
+        fillAlpha: CGFloat,
+        duration: CFTimeInterval
+    ) {
+        setupLayers()
+        guard layersReady else { return }
+
+        let w = bounds.width
+        let h = bounds.height
+        let dimColor = NSColor(calibratedWhite: 0.0, alpha: dimAlpha).cgColor
+        let fillColor = fillAlpha > 0
+            ? NSColor(srgbRed: 56/255, green: 146/255, blue: 240/255, alpha: fillAlpha).cgColor
+            : NSColor.clear.cgColor
+
+        CATransaction.begin()
+        if duration <= 0 {
+            CATransaction.setDisableActions(true)
+        } else {
+            CATransaction.setAnimationDuration(duration)
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.25, 1.0))
+        }
+
+        dimTop.backgroundColor = dimColor
+        dimBottom.backgroundColor = dimColor
+        dimLeft.backgroundColor = dimColor
+        dimRight.backgroundColor = dimColor
+
+        if let r = rect, r.width >= 1, r.height >= 1 {
+            let x1 = max(0, min(w, r.minX))
+            let y1 = max(0, min(h, r.minY))
+            let x2 = max(x1, min(w, r.maxX))
+            let y2 = max(y1, min(h, r.maxY))
+
+            dimTop.frame = CGRect(x: 0, y: 0, width: w, height: y1)
+            dimBottom.frame = CGRect(x: 0, y: y2, width: w, height: max(0, h - y2))
+            dimLeft.frame = CGRect(x: 0, y: y1, width: x1, height: max(0, y2 - y1))
+            dimRight.frame = CGRect(x: x2, y: y1, width: max(0, w - x2), height: max(0, y2 - y1))
+
+            boxLayer.isHidden = false
+            boxLayer.borderWidth = borderWidth
+            boxLayer.cornerRadius = cornerRadius
+            boxLayer.backgroundColor = fillColor
+            boxLayer.frame = CGRect(x: x1 - 1, y: y1 - 1, width: (x2 - x1) + 2, height: (y2 - y1) + 2)
+        } else {
+            dimTop.frame = CGRect(x: 0, y: 0, width: w, height: h)
+            dimBottom.frame = CGRect(x: 0, y: h, width: w, height: 0)
+            dimLeft.frame = CGRect(x: 0, y: 0, width: 0, height: 0)
+            dimRight.frame = CGRect(x: w, y: 0, width: 0, height: 0)
+            boxLayer.isHidden = true
+        }
+        CATransaction.commit()
+    }
+}
+
 final class CaptureOverlayView: NSView {
     let screenRef: NSScreen
     var loupeImage: CGImage?
     weak var coordinator: CaptureCoordinator?
+    weak var backdropView: SnapBackdropView?
+    weak var snapBadge: PillBadgeView?
+    weak var bannerBadge: PillBadgeView?
 
     var selection: CGRect? = nil
     var dragMode: DragMode = .none
@@ -739,27 +905,18 @@ final class CaptureOverlayView: NSView {
     var hoveredButtonId: String? = nil
     var toolbarButtons: [ToolbarButtonSpec] = []
 
-    // Auto-snap state: background-queue AX lookup + hardware GPU CoreAnimation 120fps gliding
+    // Auto-snap state: instant 0ms window tracking + zero-debounce coalesced background AX refinement
     private static let snapQueue = DispatchQueue(label: "helio.snap.ax", qos: .userInteractive)
     var snapLayers: [SnapLayer] = []
     var snapIndex: Int = 0
+    private var currentSnapPid: pid_t = 0
     private var hasDisplayedSnap: Bool = false
-    private var snapDebounceTimer: Timer? = nil
-    private var pendingCandidateLayers: [SnapLayer]? = nil
     private var snapQueryInFlight: Bool = false
     private var latestSnapQueryPt: CGPoint? = nil
     private var snapQueryGen: UInt64 = 0
     private var pendingSnapRect: CGRect? = nil
     private var scrollAccum: CGFloat = 0
-
-    // Hardware-accelerated GPU overlay layers (ZERO CPU full-screen draw() during snap gliding!)
-    private var gpuLayersInstalled: Bool = false
-    private let snapDimLayer = CAShapeLayer()
-    private let snapBorderLayer = CAShapeLayer()
-    private let snapPillLayer = CALayer()
-    private let snapPillText = CATextLayer()
-    private let bannerLayer = CALayer()
-    private let bannerText = CATextLayer()
+    private var lastDynamicDirtyRect: CGRect = .zero
 
     private var trackingAreaRef: NSTrackingArea?
 
@@ -772,86 +929,9 @@ final class CaptureOverlayView: NSView {
         self.loupeImage = loupeImage
         self.coordinator = coordinator
         super.init(frame: frame)
-        self.wantsLayer = true
-        self.layerContentsRedrawPolicy = .onSetNeedsDisplay
-        ensureGpuLayers()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        ensureGpuLayers()
-        syncGpuOverlay(animated: false)
-    }
-
-    private func ensureGpuLayers() {
-        guard !gpuLayersInstalled, let root = self.layer else { return }
-        gpuLayersInstalled = true
-        let scale = screenRef.backingScaleFactor
-        let skyBlueCG = NSColor(srgbRed: 56/255, green: 146/255, blue: 240/255, alpha: 1.0).cgColor
-
-        snapDimLayer.frame = bounds
-        snapDimLayer.isGeometryFlipped = true
-        snapDimLayer.fillRule = .evenOdd
-        snapDimLayer.fillColor = NSColor(calibratedWhite: 0.0, alpha: 0.28).cgColor
-        snapDimLayer.path = CGPath(rect: bounds, transform: nil)
-        snapDimLayer.contentsScale = scale
-
-        snapBorderLayer.frame = bounds
-        snapBorderLayer.isGeometryFlipped = true
-        snapBorderLayer.fillColor = NSColor(srgbRed: 56/255, green: 146/255, blue: 240/255, alpha: 0.06).cgColor
-        snapBorderLayer.strokeColor = skyBlueCG
-        snapBorderLayer.lineWidth = 2.5
-        snapBorderLayer.contentsScale = scale
-        snapBorderLayer.isHidden = true
-
-        snapPillLayer.isGeometryFlipped = true
-        snapPillLayer.backgroundColor = NSColor(calibratedWhite: 0.08, alpha: 0.86).cgColor
-        snapPillLayer.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.18).cgColor
-        snapPillLayer.borderWidth = 1.0
-        snapPillLayer.cornerRadius = 6.0
-        snapPillLayer.anchorPoint = CGPoint(x: 0, y: 0)
-        snapPillLayer.contentsScale = scale
-        snapPillLayer.isHidden = true
-
-        snapPillText.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
-        snapPillText.fontSize = 11.5
-        snapPillText.foregroundColor = NSColor.white.cgColor
-        snapPillText.contentsScale = scale
-        snapPillText.alignmentMode = .left
-        snapPillLayer.addSublayer(snapPillText)
-
-        let banner = "自动吸附区块 · 单击选中 · 滚轮/Tab 切层 · 空格直译 · 拖拽自由框选 · Esc 取消"
-        let bFont = NSFont.systemFont(ofSize: 12.5, weight: .medium)
-        let bsz = (banner as NSString).size(withAttributes: [.font: bFont])
-        let bw = ceil(bsz.width) + 20
-        let bh = ceil(bsz.height) + 10
-        let bx = max(12, (bounds.width - bw) / 2.0)
-
-        bannerLayer.isGeometryFlipped = true
-        bannerLayer.backgroundColor = NSColor(calibratedWhite: 0.08, alpha: 0.82).cgColor
-        bannerLayer.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.18).cgColor
-        bannerLayer.borderWidth = 1.0
-        bannerLayer.cornerRadius = 6.0
-        bannerLayer.anchorPoint = CGPoint(x: 0, y: 0)
-        bannerLayer.bounds = CGRect(x: 0, y: 0, width: bw, height: bh)
-        bannerLayer.position = CGPoint(x: bx, y: 36)
-        bannerLayer.contentsScale = scale
-
-        bannerText.string = banner
-        bannerText.font = bFont
-        bannerText.fontSize = 12.5
-        bannerText.foregroundColor = NSColor.white.cgColor
-        bannerText.contentsScale = scale
-        bannerText.frame = CGRect(x: 10, y: 5, width: ceil(bsz.width) + 2, height: ceil(bsz.height) + 2)
-        bannerLayer.addSublayer(bannerText)
-
-        root.addSublayer(snapDimLayer)
-        root.addSublayer(snapBorderLayer)
-        root.addSublayer(snapPillLayer)
-        root.addSublayer(bannerLayer)
-    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -875,17 +955,16 @@ final class CaptureOverlayView: NSView {
         hoveredButtonId = nil
         toolbarButtons = []
         hasDisplayedSnap = false
-        syncGpuOverlay(animated: false)
+        currentSnapPid = 0
+        syncBackdropAndBadges(animated: false)
         if mouseInside {
             updateSnap(at: mousePt, immediate: true)
         }
+        lastDynamicDirtyRect = .zero
         needsDisplay = true
     }
 
-    private func stopSnapTimers() {
-        snapDebounceTimer?.invalidate()
-        snapDebounceTimer = nil
-        pendingCandidateLayers = nil
+    private func cancelPendingSnapQueries() {
         latestSnapQueryPt = nil
         snapQueryGen &+= 1
     }
@@ -914,44 +993,40 @@ final class CaptureOverlayView: NSView {
         return local
     }
 
-    private func makeDimCutoutPath(for sr: CGRect) -> CGPath {
-        let p = CGMutablePath()
-        p.addRect(bounds)
-        let r = min(5.0, min(sr.width, sr.height) * 0.25)
-        p.addRoundedRect(in: sr, cornerWidth: r, cornerHeight: r)
-        return p
-    }
-
-    private func makeBorderPath(for sr: CGRect) -> CGPath {
-        let inset = sr.insetBy(dx: -1.0, dy: -1.0)
-        let r = min(5.0, min(inset.width, inset.height) * 0.25)
-        return CGPath(roundedRect: inset, cornerWidth: r, cornerHeight: r, transform: nil)
-    }
-
-    private func syncGpuOverlay(animated: Bool) {
-        ensureGpuLayers()
-        guard gpuLayersInstalled else { return }
-
-        // When a manual selection exists, hide GPU hover layers so draw() renders the selection + handles + loupe.
-        if selection != nil {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            snapDimLayer.removeAllAnimations()
-            snapBorderLayer.removeAllAnimations()
-            snapPillLayer.removeAllAnimations()
-            snapDimLayer.isHidden = true
-            snapBorderLayer.isHidden = true
-            snapPillLayer.isHidden = true
-            bannerLayer.isHidden = true
-            CATransaction.commit()
+    private func syncBackdropAndBadges(animated: Bool) {
+        if let sel = selection, sel.width >= 1, sel.height >= 1 {
+            bannerBadge?.isHidden = true
+            backdropView?.setCutout(
+                sel,
+                dimAlpha: 0.42,
+                borderWidth: 2.0,
+                cornerRadius: 0.0,
+                fillAlpha: 0.0,
+                duration: 0 // 0ms instant cursor-locked tracking during drag/resize/move
+            )
+            let sf = scaleFactor()
+            let pw = Int((Double(sel.width) * sf).rounded())
+            let ph = Int((Double(sel.height) * sf).rounded())
+            let dimText = "\(pw) × \(ph) px"
+            let pillY = sel.minY >= 34 ? (sel.minY - 30) : (sel.minY + 8)
+            snapBadge?.update(text: dimText, origin: CGPoint(x: sel.minX, y: pillY), maxRight: bounds.width)
             hasDisplayedSnap = false
             return
         }
 
+        bannerBadge?.isHidden = false
+
         if mouseInside, let snap = currentSnappedLocal() {
             let sr = snap.rect
-            let toDim = makeDimCutoutPath(for: sr)
-            let toBorder = makeBorderPath(for: sr)
+            let dur: CFTimeInterval = (animated && hasDisplayedSnap) ? 0.065 : 0.0
+            backdropView?.setCutout(
+                sr,
+                dimAlpha: 0.28,
+                borderWidth: 2.5,
+                cornerRadius: 5.0,
+                fillAlpha: 0.06,
+                duration: dur
+            )
 
             let sf = scaleFactor()
             let pw = Int((Double(sr.width) * sf).rounded())
@@ -959,82 +1034,24 @@ final class CaptureOverlayView: NSView {
             let layerTag = snap.total > 1
                 ? "\(snap.index + 1)/\(snap.total) · \(snap.layer.label) · \(pw) × \(ph) px · 单击选中 · 滚轮/Tab 切层"
                 : "\(snap.layer.label) · \(pw) × \(ph) px · 单击选中 / 拖拽框选"
-            let pillFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
-            let tsz = (layerTag as NSString).size(withAttributes: [.font: pillFont])
-            let pillW = ceil(tsz.width) + 16
-            let pillH = ceil(tsz.height) + 8
-            let pillY = sr.minY >= (pillH + 8) ? (sr.minY - pillH - 6) : (sr.minY + 8)
-            let pillX = min(max(8, sr.minX), max(8, bounds.width - pillW - 8))
-            let toPillPos = CGPoint(x: pillX, y: pillY)
+            let pillY = sr.minY >= 34 ? (sr.minY - 30) : (sr.minY + 8)
+            snapBadge?.update(text: layerTag, origin: CGPoint(x: sr.minX, y: pillY), maxRight: bounds.width)
 
-            let shouldAnimate = animated && hasDisplayedSnap && !snapBorderLayer.isHidden
-            let fromDim = shouldAnimate ? (snapDimLayer.presentation()?.path ?? snapDimLayer.path) : nil
-            let fromBorder = shouldAnimate ? (snapBorderLayer.presentation()?.path ?? snapBorderLayer.path) : nil
-            let fromPillPos = shouldAnimate ? (snapPillLayer.presentation()?.position ?? snapPillLayer.position) : nil
-
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            bannerLayer.isHidden = false
-            snapDimLayer.isHidden = false
-            snapBorderLayer.isHidden = false
-            snapPillLayer.isHidden = false
-
-            snapDimLayer.path = toDim
-            snapBorderLayer.path = toBorder
-            snapPillLayer.bounds = CGRect(x: 0, y: 0, width: pillW, height: pillH)
-            snapPillLayer.position = toPillPos
-            snapPillText.string = layerTag
-            snapPillText.frame = CGRect(x: 8, y: 4, width: ceil(tsz.width) + 2, height: ceil(tsz.height) + 2)
-            CATransaction.commit()
-
-            if shouldAnimate, let fDim = fromDim, let fBorder = fromBorder, let fPos = fromPillPos {
-                let timing = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-                let dur: CFTimeInterval = 0.14
-
-                let dimAnim = CABasicAnimation(keyPath: "path")
-                dimAnim.fromValue = fDim
-                dimAnim.toValue = toDim
-                dimAnim.duration = dur
-                dimAnim.timingFunction = timing
-                snapDimLayer.add(dimAnim, forKey: "glideDim")
-
-                let borderAnim = CABasicAnimation(keyPath: "path")
-                borderAnim.fromValue = fBorder
-                borderAnim.toValue = toBorder
-                borderAnim.duration = dur
-                borderAnim.timingFunction = timing
-                snapBorderLayer.add(borderAnim, forKey: "glideBorder")
-
-                let pillAnim = CABasicAnimation(keyPath: "position")
-                pillAnim.fromValue = NSValue(point: fPos)
-                pillAnim.toValue = NSValue(point: toPillPos)
-                pillAnim.duration = dur
-                pillAnim.timingFunction = timing
-                snapPillLayer.add(pillAnim, forKey: "glidePill")
-            } else {
-                snapDimLayer.removeAllAnimations()
-                snapBorderLayer.removeAllAnimations()
-                snapPillLayer.removeAllAnimations()
-            }
-
-            let wasFreeCrosshair = !hasDisplayedSnap
+            let hadCrosshair = !hasDisplayedSnap
             hasDisplayedSnap = true
-            // Clear any previous free-desktop crosshair once; subsequent 120fps glides do ZERO draw()!
-            if wasFreeCrosshair {
+            if hadCrosshair {
                 needsDisplay = true
             }
         } else {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            snapDimLayer.removeAllAnimations()
-            snapBorderLayer.removeAllAnimations()
-            snapPillLayer.removeAllAnimations()
-            bannerLayer.isHidden = false
-            snapDimLayer.isHidden = false
-            snapDimLayer.path = CGPath(rect: bounds, transform: nil)
-            snapBorderLayer.isHidden = true
-            snapPillLayer.isHidden = true
-            CATransaction.commit()
+            backdropView?.setCutout(
+                nil,
+                dimAlpha: 0.28,
+                borderWidth: 2.5,
+                cornerRadius: 5.0,
+                fillAlpha: 0.06,
+                duration: 0
+            )
+            snapBadge?.isHidden = true
             hasDisplayedSnap = false
             needsDisplay = true
         }
@@ -1045,17 +1062,26 @@ final class CaptureOverlayView: NSView {
         snapLayers = newLayers
         snapIndex = 0
         scrollAccum = 0
-        syncGpuOverlay(animated: animated)
+        syncBackdropAndBadges(animated: animated)
     }
 
     func updateSnap(at pt: CGPoint, immediate: Bool = false) {
-        guard selection == nil, coordinator != nil else { return }
-        latestSnapQueryPt = pt
-        if immediate {
-            snapDebounceTimer?.invalidate()
-            snapDebounceTimer = nil
-            pendingCandidateLayers = nil
+        guard selection == nil, let coord = coordinator else { return }
+        let cgPt = localToGlobalCG(pt)
+
+        // Instant 0ms window-level tracking whenever cursor enters a new window (zero lag before AX arrives!)
+        if let winHit = coord.snapper.windowLayer(at: cgPt) {
+            if winHit.pid != currentSnapPid {
+                currentSnapPid = winHit.pid
+                commitSnapLayers([winHit.layer], animated: !immediate && hasDisplayedSnap)
+            }
+        } else if currentSnapPid != 0 {
+            currentSnapPid = 0
+            commitSnapLayers([], animated: false)
         }
+
+        // Immediately schedule coalesced background AX refinement (ZERO artificial debounce timer!)
+        latestSnapQueryPt = pt
         if snapQueryInFlight {
             return
         }
@@ -1082,49 +1108,17 @@ final class CaptureOverlayView: NSView {
                 guard let self = self else { return }
                 self.snapQueryInFlight = false
                 if self.selection == nil && self.mouseInside && gen == self.snapQueryGen {
-                    self.handleSnapResult(newLayers, immediate: immediate)
+                    if !newLayers.isEmpty {
+                        self.commitSnapLayers(newLayers, animated: !immediate && self.hasDisplayedSnap)
+                    } else if immediate {
+                        self.commitSnapLayers([], animated: false)
+                    }
                 }
                 if self.latestSnapQueryPt != nil && self.selection == nil && self.mouseInside {
                     self.dispatchNextSnapQuery(immediate: false)
                 }
             }
         }
-    }
-
-    private func handleSnapResult(_ newLayers: [SnapLayer], immediate: Bool) {
-        if newLayers.isEmpty {
-            if immediate {
-                snapDebounceTimer?.invalidate()
-                snapDebounceTimer = nil
-                commitSnapLayers([], animated: false)
-            }
-            return
-        }
-        if newLayers == snapLayers {
-            snapDebounceTimer?.invalidate()
-            snapDebounceTimer = nil
-            pendingCandidateLayers = nil
-            return
-        }
-        if immediate || snapLayers.isEmpty {
-            snapDebounceTimer?.invalidate()
-            snapDebounceTimer = nil
-            pendingCandidateLayers = nil
-            commitSnapLayers(newLayers, animated: !snapLayers.isEmpty)
-            return
-        }
-        // Crisp 18ms single-frame settle filter + smooth 120fps CoreAnimation presentation retargeting
-        pendingCandidateLayers = newLayers
-        snapDebounceTimer?.invalidate()
-        let dt = Timer(timeInterval: 0.018, repeats: false) { [weak self] _ in
-            guard let self = self, self.selection == nil else { return }
-            if let cand = self.pendingCandidateLayers {
-                self.pendingCandidateLayers = nil
-                self.commitSnapLayers(cand, animated: true)
-            }
-        }
-        RunLoop.main.add(dt, forMode: .common)
-        snapDebounceTimer = dt
     }
 
     private func currentSnappedLocal() -> (rect: CGRect, layer: SnapLayer, index: Int, total: Int)? {
@@ -1140,7 +1134,7 @@ final class CaptureOverlayView: NSView {
         let next = min(max(0, snapIndex + delta), snapLayers.count - 1)
         if next != snapIndex {
             snapIndex = next
-            syncGpuOverlay(animated: true)
+            syncBackdropAndBadges(animated: true)
         }
     }
 
@@ -1245,14 +1239,16 @@ final class CaptureOverlayView: NSView {
         mousePt = clampPoint(convert(event.locationInWindow, from: nil))
         updateSnap(at: mousePt, immediate: true)
         window?.makeKey()
+        window?.makeFirstResponder(self)
     }
 
     override func mouseExited(with event: NSEvent) {
         mouseInside = false
-        stopSnapTimers()
+        cancelPendingSnapQueries()
         snapLayers = []
         snapIndex = 0
-        syncGpuOverlay(animated: false)
+        currentSnapPid = 0
+        syncBackdropAndBadges(animated: false)
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -1345,13 +1341,30 @@ final class CaptureOverlayView: NSView {
 
         // 4. Start new selection drag (preserving hovered auto-snap target for single-click selection!)
         coordinator?.clearSelectionsExcept(self)
-        stopSnapTimers()
+        cancelPendingSnapQueries()
         pendingSnapRect = currentSnappedLocal()?.rect
         dragMode = .creating(anchor: pt)
         selection = CGRect(origin: pt, size: .zero)
         toolbarButtons = []
-        syncGpuOverlay(animated: false)
+        syncBackdropAndBadges(animated: false)
         needsDisplay = true
+    }
+
+    private func loupeDirtyRect(around pt: CGPoint) -> CGRect {
+        let loupeW: CGFloat = 148
+        let loupeH: CGFloat = 162
+        let margin: CGFloat = 20
+        var lx = pt.x + margin
+        var ly = pt.y + margin
+        if lx + loupeW > bounds.width - 10 {
+            lx = pt.x - loupeW - margin
+        }
+        if ly + loupeH > bounds.height - 10 {
+            ly = pt.y - loupeH - margin
+        }
+        lx = min(max(4, lx - 6), bounds.width - loupeW - 4)
+        ly = min(max(4, ly - 6), bounds.height - loupeH - 4)
+        return CGRect(x: lx, y: ly, width: loupeW + 80, height: loupeH + 12)
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -1400,7 +1413,12 @@ final class CaptureOverlayView: NSView {
         case .none:
             break
         }
-        needsDisplay = true
+        // Update 5 zero-bitmap GPU quads + pill instantly (0ms), and only dirty the small loupe area!
+        syncBackdropAndBadges(animated: false)
+        let nextDirty = loupeDirtyRect(around: pt)
+        let unionDirty = lastDynamicDirtyRect.isEmpty ? bounds : lastDynamicDirtyRect.union(nextDirty)
+        lastDynamicDirtyRect = nextDirty
+        setNeedsDisplay(unionDirty)
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -1413,7 +1431,9 @@ final class CaptureOverlayView: NSView {
                     selection = snapped
                     let (_, btns) = computeToolbarLayout(for: snapped)
                     toolbarButtons = btns
+                    syncBackdropAndBadges(animated: false)
                     NSCursor.crosshair.set()
+                    lastDynamicDirtyRect = .zero
                     needsDisplay = true
                     return
                 }
@@ -1423,8 +1443,10 @@ final class CaptureOverlayView: NSView {
             pendingSnapRect = nil
             let (_, btns) = computeToolbarLayout(for: sel)
             toolbarButtons = btns
+            syncBackdropAndBadges(animated: false)
         }
         NSCursor.crosshair.set()
+        lastDynamicDirtyRect = .zero
         needsDisplay = true
     }
 
@@ -1447,7 +1469,7 @@ final class CaptureOverlayView: NSView {
                     stepSnapLayer(delta: -1)
                 } else if snapLayers.count > 1 {
                     snapIndex = (snapIndex + 1) % snapLayers.count
-                    syncGpuOverlay(animated: true)
+                    syncBackdropAndBadges(animated: true)
                 }
                 return
             }
@@ -1614,90 +1636,64 @@ final class CaptureOverlayView: NSView {
         let skyBlue = NSColor(srgbRed: 56/255, green: 146/255, blue: 240/255, alpha: 1.0)
 
         if let sel = selection, sel.width >= 1, sel.height >= 1 {
-            // Dim ONLY outside the selection rect (selection interior stays 100% clear live screen!)
-            NSColor(calibratedWhite: 0.0, alpha: 0.42).setFill()
-            CGRect(x: 0, y: 0, width: bounds.width, height: sel.minY).fill(using: .sourceOver)
-            CGRect(x: 0, y: sel.maxY, width: bounds.width, height: max(0, bounds.height - sel.maxY)).fill(using: .sourceOver)
-            CGRect(x: 0, y: sel.minY, width: sel.minX, height: sel.height).fill(using: .sourceOver)
-            CGRect(x: sel.maxX, y: sel.minY, width: max(0, bounds.width - sel.maxX), height: sel.height).fill(using: .sourceOver)
-
-            // Crisp 2pt Sky-Blue border + subtle inner white rim
-            let border = NSBezierPath(rect: sel.insetBy(dx: -1.0, dy: -1.0))
-            skyBlue.setStroke()
-            border.lineWidth = 2.0
-            border.stroke()
-
-            let inner = NSBezierPath(rect: sel.insetBy(dx: 0.5, dy: 0.5))
-            NSColor(calibratedWhite: 1.0, alpha: 0.55).setStroke()
-            inner.lineWidth = 0.8
-            inner.stroke()
-
-            // 8 resize handles
-            if sel.width >= 16 && sel.height >= 16 {
-                for h in handlePoints(for: sel) {
-                    let dot = NSBezierPath(ovalIn: CGRect(x: h.x - 4.5, y: h.y - 4.5, width: 9, height: 9))
-                    NSColor.white.setFill()
-                    dot.fill()
-                    skyBlue.setStroke()
-                    dot.lineWidth = 1.8
-                    dot.stroke()
-                }
-            }
-
-            // Floating pixel dimension pill
-            let sf = scaleFactor()
-            let pw = Int((Double(sel.width) * sf).rounded())
-            let ph = Int((Double(sel.height) * sf).rounded())
-            let dimText = "\(pw) × \(ph) px"
-            let pillY = sel.minY >= 34 ? (sel.minY - 30) : (sel.minY + 8)
-            let pillX = min(max(8, sel.minX), bounds.width - 140)
-            drawPill(text: dimText, at: CGPoint(x: pillX, y: pillY))
-
-            // Floating action toolbar once drag finished
-            if !isActivelyDragging() && sel.width >= 6 && sel.height >= 6 {
-                let (barRect, btns) = computeToolbarLayout(for: sel)
-                toolbarButtons = btns
-                let barPath = NSBezierPath(roundedRect: barRect, xRadius: 10, yRadius: 10)
-                NSColor(calibratedWhite: 0.10, alpha: 0.88).setFill()
-                barPath.fill()
-                NSColor(calibratedWhite: 1.0, alpha: 0.18).setStroke()
-                barPath.lineWidth = 1.0
-                barPath.stroke()
-
-                for btn in btns {
-                    let isHov = hoveredButtonId == btn.id
-                    let bp = NSBezierPath(roundedRect: btn.rect, xRadius: 7, yRadius: 7)
-                    if btn.primary {
-                        let fill = isHov
-                            ? NSColor(srgbRed: 72/255, green: 158/255, blue: 248/255, alpha: 1.0)
-                            : skyBlue
-                        fill.setFill()
-                        bp.fill()
-                    } else if isHov {
-                        NSColor(calibratedWhite: 1.0, alpha: 0.18).setFill()
-                        bp.fill()
+            // Note: Dim cutout, sky-blue border, and dimension pill are rendered at 0ms on GPU by SnapBackdropView + snapBadge!
+            // Here we only draw lightweight interactive chrome (handles, floating toolbar, or 4x magnifier during drag).
+            if !isActivelyDragging() {
+                // 8 resize handles
+                if sel.width >= 16 && sel.height >= 16 {
+                    for h in handlePoints(for: sel) {
+                        let dot = NSBezierPath(ovalIn: CGRect(x: h.x - 4.5, y: h.y - 4.5, width: 9, height: 9))
+                        NSColor.white.setFill()
+                        dot.fill()
+                        skyBlue.setStroke()
+                        dot.lineWidth = 1.8
+                        dot.stroke()
                     }
-                    let attrs: [NSAttributedString.Key: Any] = [
-                        .font: NSFont.systemFont(ofSize: 12, weight: btn.primary ? .semibold : .medium),
-                        .foregroundColor: NSColor.white,
-                    ]
-                    let tsz = (btn.title as NSString).size(withAttributes: attrs)
-                    (btn.title as NSString).draw(
-                        at: CGPoint(
-                            x: btn.rect.minX + (btn.rect.width - tsz.width) / 2.0,
-                            y: btn.rect.minY + (btn.rect.height - tsz.height) / 2.0 - 0.5
-                        ),
-                        withAttributes: attrs
-                    )
                 }
-            }
 
-            if isActivelyDragging() && mouseInside {
+                // Floating action toolbar once drag finished
+                if sel.width >= 6 && sel.height >= 6 {
+                    let (barRect, btns) = computeToolbarLayout(for: sel)
+                    toolbarButtons = btns
+                    let barPath = NSBezierPath(roundedRect: barRect, xRadius: 10, yRadius: 10)
+                    NSColor(calibratedWhite: 0.10, alpha: 0.88).setFill()
+                    barPath.fill()
+                    NSColor(calibratedWhite: 1.0, alpha: 0.18).setStroke()
+                    barPath.lineWidth = 1.0
+                    barPath.stroke()
+
+                    for btn in btns {
+                        let isHov = hoveredButtonId == btn.id
+                        let bp = NSBezierPath(roundedRect: btn.rect, xRadius: 7, yRadius: 7)
+                        if btn.primary {
+                            let fill = isHov
+                                ? NSColor(srgbRed: 72/255, green: 158/255, blue: 248/255, alpha: 1.0)
+                                : skyBlue
+                            fill.setFill()
+                            bp.fill()
+                        } else if isHov {
+                            NSColor(calibratedWhite: 1.0, alpha: 0.18).setFill()
+                            bp.fill()
+                        }
+                        let attrs: [NSAttributedString.Key: Any] = [
+                            .font: NSFont.systemFont(ofSize: 12, weight: btn.primary ? .semibold : .medium),
+                            .foregroundColor: NSColor.white,
+                        ]
+                        let tsz = (btn.title as NSString).size(withAttributes: attrs)
+                        (btn.title as NSString).draw(
+                            at: CGPoint(
+                                x: btn.rect.minX + (btn.rect.width - tsz.width) / 2.0,
+                                y: btn.rect.minY + (btn.rect.height - tsz.height) / 2.0 - 0.5
+                            ),
+                            withAttributes: attrs
+                        )
+                    }
+                }
+            } else if mouseInside {
                 drawMagnifierOrHud(around: mousePt)
             }
         } else {
-            // GPU CoreAnimation layers (`snapDimLayer`, `snapBorderLayer`, `snapPillLayer`, `bannerLayer`)
-            // handle 100% of hover snap dimming, borders, pills, and 120fps gliding with ZERO CPU redraws.
+            // GPU SnapBackdropView + PillBadgeView handle 100% of hover snap visuals with ZERO CPU redraws.
             // Only draw the subtle dashed crosshair when hovering empty desktop without a snapped window.
             if mouseInside && !hasDisplayedSnap {
                 NSColor(srgbRed: 56/255, green: 146/255, blue: 240/255, alpha: 0.55).setStroke()
@@ -1780,12 +1776,37 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
             win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
             win.setFrame(screen.frame, display: true)
 
+            let fullBounds = CGRect(origin: .zero, size: screen.frame.size)
+            let container = FlippedContainerView(frame: fullBounds)
+            let backdrop = SnapBackdropView(frame: fullBounds)
             let view = CaptureOverlayView(
-                frame: CGRect(origin: .zero, size: screen.frame.size),
+                frame: fullBounds,
                 screen: screen,
                 loupeImage: loupeImages[idx],
                 coordinator: coord
             )
+            let snapBadge = PillBadgeView(
+                font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
+                bgAlpha: 0.86
+            )
+            snapBadge.isHidden = true
+            let bannerBadge = PillBadgeView(
+                font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
+                bgAlpha: 0.82
+            )
+            let bannerText = "自动吸附区块 · 单击选中 · 滚轮/Tab 切层 · 空格直译 · 拖拽自由框选 · Esc 取消"
+            bannerBadge.update(text: bannerText, origin: CGPoint(x: 0, y: 36), maxRight: fullBounds.width)
+            bannerBadge.frame.origin.x = max(12, (fullBounds.width - bannerBadge.frame.width) / 2.0)
+
+            view.backdropView = backdrop
+            view.snapBadge = snapBadge
+            view.bannerBadge = bannerBadge
+
+            container.addSubview(backdrop)
+            container.addSubview(view)
+            container.addSubview(snapBadge)
+            container.addSubview(bannerBadge)
+
             if screen.frame.contains(cursorLoc) {
                 view.mouseInside = true
                 let localX = cursorLoc.x - screen.frame.minX
@@ -1794,14 +1815,19 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
                 view.updateSnap(at: view.mousePt, immediate: true)
                 keyWin = win
             }
-            win.contentView = view
+            win.contentView = container
             coord.windows.append(win)
             coord.views.append(view)
             win.orderFrontRegardless()
         }
 
         NSApp.activate(ignoringOtherApps: true)
-        (keyWin ?? coord.windows.first)?.makeKeyAndOrderFront(nil)
+        if let kw = keyWin ?? coord.windows.first {
+            kw.makeKeyAndOrderFront(nil)
+            if let ov = coord.views.first(where: { $0.window === kw }) {
+                kw.makeFirstResponder(ov)
+            }
+        }
         NSCursor.crosshair.set()
     }
 }
