@@ -387,6 +387,7 @@ pub struct HelioApp {
 
     result: String,
     status: String,
+    last_engine_label: String,
     error_msg: Option<String>,
     partial_interrupted: bool,
     streaming: bool,
@@ -467,6 +468,7 @@ impl HelioApp {
             constraints_open: false,
             result: String::new(),
             status: String::new(),
+            last_engine_label: String::new(),
             error_msg: None,
             partial_interrupted: false,
             streaming: false,
@@ -682,6 +684,178 @@ impl HelioApp {
         Self::resolve_engine(&self.config, &self.api_base, &self.api_key)
     }
 
+    fn provider_short_tag(p: TranslateProvider) -> &'static str {
+        match p {
+            TranslateProvider::BilibiliIndex => "B站",
+            TranslateProvider::GoogleFree => "Google",
+            TranslateProvider::MyMemoryFree => "MyMemory",
+            TranslateProvider::ZhipuFree => "智谱",
+            TranslateProvider::SiliconFlowFree => "硅基",
+            TranslateProvider::ModelScopeFree => "魔搭",
+            TranslateProvider::GroqFree => "Groq",
+            TranslateProvider::GeminiFree => "Gemini",
+            TranslateProvider::OpenRouterFree => "OpenRouter",
+            TranslateProvider::CustomOpenAi => "自定义",
+        }
+    }
+
+    /// Shorten a raw model ID for clean inline pill display (e.g. `vendor/deepseek-v4.1-flash` -> `deepseek-v4.1-flash`).
+    fn compact_model_name(raw: &str, max_chars: usize) -> String {
+        let trimmed = raw.trim();
+        let clean = trimmed
+            .strip_prefix("Index-Translate-")
+            .map(|s| s.strip_suffix("-A3B").unwrap_or(s))
+            .unwrap_or_else(|| trimmed.rsplit('/').next().unwrap_or(trimmed));
+        let count = clean.chars().count();
+        if count <= max_chars || max_chars <= 1 {
+            clean.to_string()
+        } else {
+            let prefix: String = clean.chars().take(max_chars - 1).collect();
+            format!("{prefix}…")
+        }
+    }
+
+    fn is_provider_configured(&self, p: TranslateProvider) -> bool {
+        match p {
+            TranslateProvider::BilibiliIndex
+            | TranslateProvider::GoogleFree
+            | TranslateProvider::MyMemoryFree => true,
+            TranslateProvider::CustomOpenAi => !self.api_base.trim().is_empty(),
+            _ => !self.config.provider_key(p).is_empty(),
+        }
+    }
+
+    fn format_engine_pill_label(
+        cfg: &AppConfig,
+        model: ModelChoice,
+        custom_base: &str,
+        compact: bool,
+    ) -> String {
+        let p = cfg.translate_provider;
+        match p {
+            TranslateProvider::BilibiliIndex => {
+                let tier = match model {
+                    ModelChoice::Auto => "智能",
+                    ModelChoice::Fast2B => "2B",
+                    ModelChoice::Balanced9B => "9B",
+                    ModelChoice::Flagship35B => "35B",
+                };
+                if compact {
+                    format!("B站·{tier}")
+                } else {
+                    format!("B站 · {tier}")
+                }
+            }
+            TranslateProvider::GoogleFree => {
+                if compact {
+                    String::from("Google")
+                } else {
+                    String::from("Google 翻译")
+                }
+            }
+            TranslateProvider::MyMemoryFree => String::from("MyMemory"),
+            TranslateProvider::ZhipuFree
+            | TranslateProvider::SiliconFlowFree
+            | TranslateProvider::ModelScopeFree
+            | TranslateProvider::GroqFree
+            | TranslateProvider::GeminiFree
+            | TranslateProvider::OpenRouterFree => {
+                let tag = Self::provider_short_tag(p);
+                if compact {
+                    tag.to_string()
+                } else {
+                    let m = Self::compact_model_name(&cfg.provider_model(p), 16);
+                    format!("{tag} · {m}")
+                }
+            }
+            TranslateProvider::CustomOpenAi => {
+                if custom_base.trim().is_empty() {
+                    String::from("自定义(未配)")
+                } else if !cfg.custom_model.trim().is_empty() {
+                    if compact {
+                        Self::compact_model_name(&cfg.custom_model, 12)
+                    } else {
+                        format!(
+                            "自定义 · {}",
+                            Self::compact_model_name(&cfg.custom_model, 18)
+                        )
+                    }
+                } else if compact {
+                    String::from("自定义")
+                } else {
+                    String::from("自定义 OpenAI")
+                }
+            }
+        }
+    }
+
+    /// Exact post-resolution badge shown during and after a translation (e.g. `B站 · 35B`, `自定义 · deepseek-v4.1-flash`).
+    fn format_resolved_engine_badge(cfg: &AppConfig, resolved_model: &str) -> String {
+        let p = cfg.translate_provider;
+        match p {
+            TranslateProvider::BilibiliIndex => {
+                format!("B站 · {}", Self::compact_model_name(resolved_model, 16))
+            }
+            TranslateProvider::GoogleFree => String::from("Google 翻译"),
+            TranslateProvider::MyMemoryFree => String::from("MyMemory"),
+            TranslateProvider::ZhipuFree
+            | TranslateProvider::SiliconFlowFree
+            | TranslateProvider::ModelScopeFree
+            | TranslateProvider::GroqFree
+            | TranslateProvider::GeminiFree
+            | TranslateProvider::OpenRouterFree => {
+                format!(
+                    "{} · {}",
+                    Self::provider_short_tag(p),
+                    Self::compact_model_name(resolved_model, 24)
+                )
+            }
+            TranslateProvider::CustomOpenAi => {
+                let m = resolved_model.trim();
+                if m.is_empty() {
+                    String::from("自定义 OpenAI")
+                } else {
+                    format!("自定义 · {}", Self::compact_model_name(m, 24))
+                }
+            }
+        }
+    }
+
+    fn active_engine_pill_label(&self, compact: bool) -> String {
+        Self::format_engine_pill_label(&self.config, self.model, &self.api_base, compact)
+    }
+
+    fn active_engine_summary_line(&self) -> String {
+        let p = self.config.translate_provider;
+        let (base, _, model_override, _) = self.active_engine();
+        let model_desc = match p {
+            TranslateProvider::BilibiliIndex => match self.model {
+                ModelChoice::Auto => String::from("智能分流 (2B/35B)"),
+                ModelChoice::Fast2B => String::from("Index-Translate-2B"),
+                ModelChoice::Balanced9B => String::from("Index-Translate-9B"),
+                ModelChoice::Flagship35B => String::from("Index-Translate-35B-A3B"),
+            },
+            TranslateProvider::GoogleFree | TranslateProvider::MyMemoryFree => {
+                String::from("内置免 Key 直连")
+            }
+            _ if !model_override.is_empty() => model_override,
+            _ => String::from("默认模型"),
+        };
+        let endpoint = if base.is_empty() {
+            String::from("未填写端点")
+        } else {
+            base
+        };
+        format!("{} · {}  →  {}", p.short_name(), model_desc, endpoint)
+    }
+
+    fn active_engine_tooltip(&self) -> String {
+        format!(
+            "当前引擎：{}\n点击一键切换引擎或模型",
+            self.active_engine_summary_line()
+        )
+    }
+
     fn start_translation(&mut self) {
         let text = self.source.trim().to_string();
         if text.is_empty() {
@@ -754,10 +928,9 @@ impl HelioApp {
                 .resolve(&text, has_custom_constraints, false)
                 .to_string()
         };
-        let short_model = chosen_model
-            .strip_prefix("Index-Translate-")
-            .unwrap_or(&chosen_model);
-        self.status = format!("{short_model} · 翻译中");
+        let engine_badge = Self::format_resolved_engine_badge(&self.config, &chosen_model);
+        self.last_engine_label = engine_badge.clone();
+        self.status = format!("{engine_badge} · 翻译中…");
 
         let source_snapshot = text.clone();
         let target_label = self.target_lang.short_label().to_string();
@@ -939,6 +1112,7 @@ impl HelioApp {
         self.streaming = true;
 
         let ocr_provider = self.config.ocr_provider;
+        self.last_engine_label = self.active_engine_pill_label(false);
         self.status = match ocr_provider {
             OcrProvider::Auto | OcrProvider::SystemNative => String::from("正在高精度识别截图文字…"),
             OcrProvider::VisionLlm => String::from("多模态视觉大模型识别翻译中…"),
@@ -1457,6 +1631,7 @@ impl HelioApp {
                     self.dict_card = Some(card);
                     self.dict_loading = false;
                     self.partial_interrupted = false;
+                    self.last_engine_label.clear();
                     self.status.clear();
                 }
                 AsyncEvent::DictError { req_id, message } if req_id == self.req_id => {
@@ -1521,8 +1696,11 @@ impl HelioApp {
                     engine_badge,
                 } if req_id == self.req_id => {
                     self.source = source_text;
-                    self.ocr_badge = engine_badge;
-                    self.status = String::from("识别完成，正在流式翻译…");
+                    self.ocr_badge = engine_badge.clone();
+                    if engine_badge.starts_with("视觉模型") {
+                        self.last_engine_label = engine_badge;
+                    }
+                    self.status = format!("{} · 翻译中…", self.last_engine_label);
                     if self.config.auto_gloss {
                         self.gloss_open = true;
                     }
@@ -1753,6 +1931,150 @@ impl HelioApp {
                 }
             }
         });
+    }
+
+    /// One-click engine & model quick switcher shared across Translate, Compact bubble, and Document pages.
+    fn render_engine_switcher_btn(
+        &mut self,
+        ui: &mut Ui<'_>,
+        compact: bool,
+        auto_retranslate: bool,
+    ) {
+        let pill_label = self.active_engine_pill_label(compact);
+        let tip = self.active_engine_tooltip();
+        let cur = self.config.translate_provider;
+        let trigger = ui
+            .button(pill_label)
+            .icon_end(IconName::ChevronDown)
+            .ghost()
+            .small()
+            .tooltip(tip)
+            .response();
+
+        let mut switched = false;
+        let mut open_engine_settings: Option<TranslateProvider> = None;
+
+        ui.dropdown_menu(&trigger).children(|ui| {
+            // Section 1: Sub-model choices for the currently active provider (1-click model switch!)
+            match cur {
+                TranslateProvider::BilibiliIndex => {
+                    ui.menu_label("当前模型（B站 Index-Translate）");
+                    for (choice, label) in ModelChoice::ALL {
+                        let item_label = if self.model == choice {
+                            format!("✓ {label}")
+                        } else {
+                            format!("   {label}")
+                        };
+                        if ui.menu_item(item_label).clicked() {
+                            self.model = choice;
+                            switched = true;
+                        }
+                    }
+                    ui.menu_separator();
+                }
+                p if p.is_free_with_key() && !p.preset_models().is_empty() => {
+                    ui.menu_label(format!("当前模型（{}）", p.short_name()));
+                    let cur_model = self.config.provider_model(p);
+                    for &preset in p.preset_models() {
+                        let short = Self::compact_model_name(preset, 28);
+                        let item_label = if cur_model == preset {
+                            format!("✓ {short}")
+                        } else {
+                            format!("   {short}")
+                        };
+                        if ui.menu_item(item_label).clicked() {
+                            *self.config.provider_model_mut(p) = preset.to_string();
+                            switched = true;
+                        }
+                    }
+                    ui.menu_separator();
+                }
+                _ => {}
+            }
+
+            // Section 2: Keyless zero-config engines (always ready)
+            ui.menu_label("免 Key 引擎");
+            for (prov, label) in TranslateProvider::KEYLESS_GROUP {
+                let item_label = if cur == prov {
+                    format!("✓ {label}")
+                } else {
+                    format!("   {label}")
+                };
+                if ui.menu_item(item_label).clicked() {
+                    self.config.translate_provider = prov;
+                    switched = true;
+                }
+            }
+
+            // Section 3: Configured free-key providers + Custom OpenAI
+            ui.menu_separator();
+            ui.menu_label("自定义与已配密钥引擎");
+
+            for (prov, label) in TranslateProvider::FREE_KEY_GROUP {
+                if !self.is_provider_configured(prov) && cur != prov {
+                    continue;
+                }
+                let short_m = Self::compact_model_name(&self.config.provider_model(prov), 18);
+                let item_label = if cur == prov {
+                    format!("✓ {label} · {short_m}")
+                } else {
+                    format!("   {label} · {short_m}")
+                };
+                if ui.menu_item(item_label).clicked() {
+                    self.config.translate_provider = prov;
+                    switched = true;
+                }
+            }
+
+            let custom_ready = self.is_provider_configured(TranslateProvider::CustomOpenAi);
+            let custom_label = if !custom_ready {
+                String::from("   自定义 OpenAI（去配置…）")
+            } else {
+                let m = Self::compact_model_name(&self.config.custom_model, 20);
+                let suffix = if m.is_empty() {
+                    String::from("自定义 OpenAI")
+                } else {
+                    format!("自定义 OpenAI · {m}")
+                };
+                if cur == TranslateProvider::CustomOpenAi {
+                    format!("✓ {suffix}")
+                } else {
+                    format!("   {suffix}")
+                }
+            };
+            if ui.menu_item(custom_label).clicked() {
+                if custom_ready {
+                    self.config.translate_provider = TranslateProvider::CustomOpenAi;
+                    switched = true;
+                } else {
+                    open_engine_settings = Some(TranslateProvider::CustomOpenAi);
+                }
+            }
+
+            ui.menu_separator();
+            if ui
+                .menu_item("管理全部引擎与密钥…")
+                .icon(IconName::Settings)
+                .clicked()
+            {
+                open_engine_settings = Some(self.config.translate_provider);
+            }
+        });
+
+        if switched {
+            self.api_dirty = false;
+            self.save_config();
+            let now_label = self.active_engine_pill_label(false);
+            self.pending_toast = Some(format!("已切换引擎：{now_label}"));
+            if auto_retranslate && !self.source.trim().is_empty() {
+                self.start_translation();
+            }
+        } else if let Some(target_prov) = open_engine_settings {
+            self.config.translate_provider = target_prov;
+            self.enter_editorial();
+            self.rail_page = RailPage::Settings;
+            self.settings_tab = SettingsTab::Engine;
+        }
     }
 
     // =========================================================================
@@ -2390,6 +2712,7 @@ impl HelioApp {
                         self.gloss_open_idx = None;
                         self.source_editing = false;
                         self.error_msg = None;
+                        self.last_engine_label.clear();
                         self.status.clear();
                     }
 
@@ -2420,6 +2743,8 @@ impl HelioApp {
                     }
 
                     ui.spacer();
+
+                    self.render_engine_switcher_btn(ui, narrow, true);
 
                     let go_btn = ui
                         .button(if self.streaming { "翻译中" } else { "翻译" })
@@ -2454,6 +2779,8 @@ impl HelioApp {
                         ui.badge(self.target_lang.short_label());
                         if !self.status.is_empty() {
                             ui.text(&self.status).text_sm().muted().truncate();
+                        } else if !self.last_engine_label.is_empty() && self.dict_card.is_none() {
+                            ui.badge(&self.last_engine_label);
                         }
                         ui.spacer();
                         if !self.result.trim().is_empty() {
@@ -2672,6 +2999,7 @@ impl HelioApp {
                     ui.text("译为").text_sm().muted();
                 }
                 self.render_doc_lang_target_btn(ui);
+                self.render_engine_switcher_btn(ui, narrow, false);
 
                 if let Some((_, fmt, total, _, _, _)) = &doc_meta {
                     if !very_narrow {
@@ -4050,6 +4378,21 @@ impl HelioApp {
                                 }
                             });
 
+                            ui.row()
+                                .w_fill()
+                                .px(10)
+                                .py(6)
+                                .gap(6)
+                                .bg_surface()
+                                .rounded(8)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.badge("当前生效").primary();
+                                    ui.text(self.active_engine_summary_line())
+                                        .text_sm()
+                                        .truncate();
+                                });
+
                             // Group 1: Free & Keyless (zero signup)
                             ui.row().w_fill().items_center().gap(6).children(|ui| {
                                 ui.text("免 Key 开箱即用").text_sm().font_semibold().muted();
@@ -4079,10 +4422,16 @@ impl HelioApp {
                             ui.flow().w_fill().gap(6).children(|ui| {
                                 for (prov, label) in TranslateProvider::FREE_KEY_GROUP {
                                     let active = self.config.translate_provider == prov;
-                                    let btn = if active {
-                                        ui.button(label).primary().small()
+                                    let configured = self.is_provider_configured(prov);
+                                    let display = if configured {
+                                        format!("{label} •")
                                     } else {
-                                        ui.button(label).small()
+                                        label.to_string()
+                                    };
+                                    let btn = if active {
+                                        ui.button(display).primary().small()
+                                    } else {
+                                        ui.button(display).small()
                                     };
                                     if btn.clicked() {
                                         self.config.translate_provider = prov;
@@ -4091,10 +4440,17 @@ impl HelioApp {
                                 }
                                 let custom_active =
                                     self.config.translate_provider == TranslateProvider::CustomOpenAi;
+                                let custom_display =
+                                    if self.is_provider_configured(TranslateProvider::CustomOpenAi)
+                                    {
+                                        "自定义 OpenAI •"
+                                    } else {
+                                        "自定义 OpenAI"
+                                    };
                                 let cbtn = if custom_active {
-                                    ui.button("自定义 OpenAI").primary().small()
+                                    ui.button(custom_display).primary().small()
                                 } else {
-                                    ui.button("自定义 OpenAI").small()
+                                    ui.button(custom_display).small()
                                 };
                                 if cbtn.clicked() {
                                     self.config.translate_provider = TranslateProvider::CustomOpenAi;
@@ -4796,6 +5152,8 @@ impl HelioApp {
 
                     ui.spacer();
 
+                    self.render_engine_switcher_btn(ui, true, true);
+
                     if ui
                         .button("复制")
                         .icon(IconName::Copy)
@@ -4987,5 +5345,44 @@ mod tests {
         assert_eq!(base, custom_base);
         assert_eq!(key, custom_key);
         assert_eq!(model, "deepseek-v4.1-flash");
+    }
+
+    #[test]
+    fn engine_pill_and_resolved_badges_are_clear_and_concise() {
+        assert_eq!(
+            HelioApp::compact_model_name("Index-Translate-35B-A3B", 16),
+            "35B"
+        );
+        assert_eq!(
+            HelioApp::compact_model_name("bailian-token-plan/deepseek-v4.1-flash-1017", 20),
+            "deepseek-v4.1-flash…"
+        );
+
+        let mut cfg = AppConfig::default();
+        cfg.translate_provider = TranslateProvider::BilibiliIndex;
+        assert_eq!(
+            HelioApp::format_engine_pill_label(&cfg, ModelChoice::Auto, "", false),
+            "B站 · 智能"
+        );
+        assert_eq!(
+            HelioApp::format_resolved_engine_badge(&cfg, "Index-Translate-35B-A3B"),
+            "B站 · 35B"
+        );
+
+        cfg.translate_provider = TranslateProvider::CustomOpenAi;
+        cfg.custom_model = "bailian-token-plan/deepseek-v4.1-flash".to_string();
+        assert_eq!(
+            HelioApp::format_engine_pill_label(
+                &cfg,
+                ModelChoice::Auto,
+                "http://127.0.0.1:3425/v1",
+                false
+            ),
+            "自定义 · deepseek-v4.1-fla…"
+        );
+        assert_eq!(
+            HelioApp::format_resolved_engine_badge(&cfg, &cfg.custom_model),
+            "自定义 · deepseek-v4.1-flash"
+        );
     }
 }
