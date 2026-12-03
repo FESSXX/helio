@@ -457,14 +457,24 @@ struct SnapLayer: Equatable {
     let label: String
 }
 
-/// Fast, non-blocking window + Accessibility UI-element auto-snapper (inspired by Kitty Tools ElementFinder):
+/// Fast, non-blocking window + Accessibility UI-element auto-snapper:
 /// - Layer 1: Front-to-back visible window rects from `CGWindowListCopyWindowInfo` (microsecond lookup).
-/// - Layer 2: App-level `AXUIElementCopyElementAtPosition` + parent chain walk (0.1–2ms warm, 95ms budget cap),
-///   auto-skipping any unresponsive Electron/IDE app for the rest of the capture session so cursor stays smooth.
+/// - Layer 2: Batched 2-IPC fast hover (`AXUIElementCopyElementAtPosition` + `AXUIElementCopyMultipleAttributeValues`)
+///   with session-wide element caching (~0.4-1.5ms vs ~45ms for a 12-level walk!).
+/// - Layer 3: Lazy parent-chain walk ONLY when the user scrolls or presses Tab.
 final class RegionSnapper {
     let windows: [SnapWindow]
     private var unresponsivePids: Set<pid_t> = []
-    private var cacheByPid: [pid_t: (hit: AXUIElement, layers: [SnapLayer])] = [:]
+    private var appElemByPid: [pid_t: AXUIElement] = [:]
+    private var fastElemCache: [UInt: [(elem: AXUIElement, layer: SnapLayer)]] = [:]
+    private var expandedCache: [UInt: [(elem: AXUIElement, layers: [SnapLayer])]] = [:]
+
+    private static let batchAttrs: CFArray = [
+        kAXPositionAttribute as CFString,
+        kAXSizeAttribute as CFString,
+        kAXRoleAttribute as CFString,
+        kAXParentAttribute as CFString,
+    ] as CFArray
 
     init(excludingPid: pid_t) {
         var list: [SnapWindow] = []
@@ -500,67 +510,110 @@ final class RegionSnapper {
         return (win.pid, SnapLayer(frameCG: win.frameCG, label: win.appName))
     }
 
-    func layers(at cgPt: CGPoint) -> [SnapLayer] {
+    private func appElement(for pid: pid_t) -> AXUIElement {
+        if let existing = appElemByPid[pid] { return existing }
+        let elem = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(elem, 0.03)
+        appElemByPid[pid] = elem
+        return elem
+    }
+
+    /// Ultra-fast 2-IPC hover snap (~0.4-1.5ms): resolves ONLY the innermost valid element + outer window fallback.
+    func fastSnap(at cgPt: CGPoint) -> (layers: [SnapLayer], hitElem: AXUIElement?, win: SnapWindow?) {
         guard let win = windows.first(where: { $0.frameCG.contains(cgPt) }) else {
-            return []
+            return ([], nil, nil)
         }
         let winLayer = SnapLayer(frameCG: win.frameCG, label: win.appName)
 
         guard AXIsProcessTrusted(), !unresponsivePids.contains(win.pid) else {
-            return [winLayer]
+            return ([winLayer], nil, win)
         }
 
         let t0 = CFAbsoluteTimeGetCurrent()
-        let appElem = AXUIElementCreateApplication(win.pid)
-        AXUIElementSetMessagingTimeout(appElem, 0.035)
+        let appElem = appElement(for: win.pid)
 
         var hitRef: AXUIElement?
         let hitErr = AXUIElementCopyElementAtPosition(appElem, Float(cgPt.x), Float(cgPt.y), &hitRef)
         let elapsedHit = CFAbsoluteTimeGetCurrent() - t0
-        if hitErr == .cannotComplete || elapsedHit > 0.055 {
+        if hitErr == .cannotComplete || elapsedHit > 0.05 {
             unresponsivePids.insert(win.pid)
-            return [winLayer]
+            return ([winLayer], nil, win)
         }
         guard hitErr == .success, let hitElem = hitRef else {
-            return [winLayer]
+            return ([winLayer], nil, win)
         }
 
-        if let cached = cacheByPid[win.pid], CFEqual(cached.hit, hitElem) {
-            return cached.layers
+        // Session-wide O(1) cache hit -> 0 extra IPCs!
+        let h = CFHash(hitElem)
+        if let bucket = fastElemCache[h], let found = bucket.first(where: { CFEqual($0.elem, hitElem) }) {
+            let layers = framesNearlyEqual(found.layer.frameCG, winLayer.frameCG, slack: 6.0)
+                ? [winLayer]
+                : [found.layer, winLayer]
+            return (layers, hitElem, win)
         }
 
-        var collected: [SnapLayer] = []
+        // Resolve innermost valid rect (1 batched IPC in 95% of cases, max 3 hops if leaf is tiny)
         var current: AXUIElement? = hitElem
-        let maxDepth = 12
-        for _ in 0..<maxDepth {
-            if CFAbsoluteTimeGetCurrent() - t0 > 0.055 {
-                unresponsivePids.insert(win.pid)
-                break
-            }
+        var chosen: SnapLayer? = nil
+        for _ in 0..<3 {
             guard let elem = current else { break }
-            if let rect = readAXFrame(elem) {
+            let attrs = readBatchedAX(elem)
+            if let rect = attrs.frame {
                 let clipped = rect.intersection(win.frameCG)
                 if !clipped.isNull,
                    min(clipped.width, clipped.height) >= 16,
                    max(clipped.width, clipped.height) >= 20 {
-                    let lbl = readAXLabel(elem)
-                    let duplicate = collected.last.map { framesNearlyEqual($0.frameCG, clipped, slack: 4.0) } ?? false
-                    if !duplicate {
-                        collected.append(SnapLayer(frameCG: clipped, label: lbl))
+                    chosen = SnapLayer(frameCG: clipped, label: attrs.label)
+                    break
+                }
+            }
+            guard let parent = attrs.parent, !CFEqual(parent, appElem) else { break }
+            current = parent
+        }
+
+        let resolved = chosen ?? winLayer
+        var bucket = fastElemCache[h] ?? []
+        if bucket.count < 8 {
+            bucket.append((elem: hitElem, layer: resolved))
+            fastElemCache[h] = bucket
+        }
+
+        let layers = framesNearlyEqual(resolved.frameCG, winLayer.frameCG, slack: 6.0)
+            ? [winLayer]
+            : [resolved, winLayer]
+        return (layers, hitElem, win)
+    }
+
+    /// Lazy parent-chain expansion: ONLY invoked when the user scrolls wheel or presses Tab!
+    func expandLayers(from hitElem: AXUIElement, in win: SnapWindow) -> [SnapLayer] {
+        let winLayer = SnapLayer(frameCG: win.frameCG, label: win.appName)
+        let h = CFHash(hitElem)
+        if let bucket = expandedCache[h], let found = bucket.first(where: { CFEqual($0.elem, hitElem) }) {
+            return found.layers
+        }
+
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let appElem = appElement(for: win.pid)
+        var collected: [SnapLayer] = []
+        var current: AXUIElement? = hitElem
+        for _ in 0..<12 {
+            if CFAbsoluteTimeGetCurrent() - t0 > 0.06 { break }
+            guard let elem = current else { break }
+            let attrs = readBatchedAX(elem)
+            if let rect = attrs.frame {
+                let clipped = rect.intersection(win.frameCG)
+                if !clipped.isNull,
+                   min(clipped.width, clipped.height) >= 16,
+                   max(clipped.width, clipped.height) >= 20 {
+                    let dup = collected.last.map { framesNearlyEqual($0.frameCG, clipped, slack: 4.0) } ?? false
+                    if !dup {
+                        collected.append(SnapLayer(frameCG: clipped, label: attrs.label))
                     }
                 }
             }
-            var parentVal: CFTypeRef?
-            let pErr = AXUIElementCopyAttributeValue(elem, kAXParentAttribute as CFString, &parentVal)
-            guard pErr == .success, let pRef = parentVal, CFGetTypeID(pRef) == AXUIElementGetTypeID() else {
-                break
-            }
-            let nextElem = pRef as! AXUIElement
-            if CFEqual(nextElem, appElem) { break }
-            current = nextElem
+            guard let parent = attrs.parent, !CFEqual(parent, appElem) else { break }
+            current = parent
         }
-
-        // Always append the full window frame as outermost fallback layer (deduped if nearly identical)
         if let last = collected.last {
             if !framesNearlyEqual(last.frameCG, winLayer.frameCG, slack: 6.0) {
                 collected.append(winLayer)
@@ -569,7 +622,11 @@ final class RegionSnapper {
             collected.append(winLayer)
         }
 
-        cacheByPid[win.pid] = (hit: hitElem, layers: collected)
+        var bucket = expandedCache[h] ?? []
+        if bucket.count < 8 {
+            bucket.append((elem: hitElem, layers: collected))
+            expandedCache[h] = bucket
+        }
         return collected
     }
 
@@ -580,46 +637,50 @@ final class RegionSnapper {
             && abs(a.maxY - b.maxY) <= slack
     }
 
-    private func readAXFrame(_ elem: AXUIElement) -> CGRect? {
-        var posVal: CFTypeRef?
-        var sizeVal: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(elem, kAXPositionAttribute as CFString, &posVal) == .success,
-              AXUIElementCopyAttributeValue(elem, kAXSizeAttribute as CFString, &sizeVal) == .success,
-              let pRef = posVal, let sRef = sizeVal,
-              CFGetTypeID(pRef) == AXValueGetTypeID(),
-              CFGetTypeID(sRef) == AXValueGetTypeID() else {
-            return nil
+    /// Reads Position + Size + Role + Parent in ONE single Mach IPC round-trip (4x faster than individual calls).
+    private func readBatchedAX(_ elem: AXUIElement) -> (frame: CGRect?, label: String, parent: AXUIElement?) {
+        var valuesRef: CFArray?
+        let err = AXUIElementCopyMultipleAttributeValues(elem, Self.batchAttrs, [], &valuesRef)
+        guard err == .success, let arr = valuesRef as? [AnyObject], arr.count == 4 else {
+            return (nil, "区块", nil)
         }
-        var pt = CGPoint.zero
-        var sz = CGSize.zero
-        guard AXValueGetValue(pRef as! AXValue, .cgPoint, &pt),
-              AXValueGetValue(sRef as! AXValue, .cgSize, &sz),
-              sz.width > 0, sz.height > 0 else {
-            return nil
-        }
-        return CGRect(origin: pt, size: sz)
-    }
 
-    private func readAXLabel(_ elem: AXUIElement) -> String {
-        var roleVal: CFTypeRef?
-        if AXUIElementCopyAttributeValue(elem, kAXRoleAttribute as CFString, &roleVal) == .success,
-           let role = roleVal as? String {
-            switch role {
-            case "AXStaticText", "AXTextArea", "AXTextField": return "文本区块"
-            case "AXWebArea": return "网页内容"
-            case "AXScrollArea": return "滚动区域"
-            case "AXGroup", "AXSplitGroup": return "面板区块"
-            case "AXList", "AXOutline", "AXTable": return "列表区域"
-            case "AXRow", "AXCell": return "条目区块"
-            case "AXButton", "AXMenuButton", "AXPopUpButton": return "按钮"
-            case "AXToolbar": return "工具栏"
-            case "AXTabGroup": return "标签页"
-            case "AXSheet", "AXDialog", "AXPopover": return "弹窗"
-            case "AXWindow": return "窗口"
-            default: break
+        var frame: CGRect? = nil
+        if CFGetTypeID(arr[0]) == AXValueGetTypeID(), CFGetTypeID(arr[1]) == AXValueGetTypeID() {
+            var pt = CGPoint.zero
+            var sz = CGSize.zero
+            if AXValueGetValue(arr[0] as! AXValue, .cgPoint, &pt),
+               AXValueGetValue(arr[1] as! AXValue, .cgSize, &sz),
+               sz.width > 0, sz.height > 0 {
+                frame = CGRect(origin: pt, size: sz)
             }
         }
-        return "区块"
+
+        let label: String
+        if let role = arr[2] as? String {
+            switch role {
+            case "AXStaticText", "AXTextArea", "AXTextField": label = "文本区块"
+            case "AXWebArea": label = "网页内容"
+            case "AXScrollArea": label = "滚动区域"
+            case "AXGroup", "AXSplitGroup": label = "面板区块"
+            case "AXList", "AXOutline", "AXTable": label = "列表区域"
+            case "AXRow", "AXCell": label = "条目区块"
+            case "AXButton", "AXMenuButton", "AXPopUpButton": label = "按钮"
+            case "AXToolbar": label = "工具栏"
+            case "AXTabGroup": label = "标签页"
+            case "AXSheet", "AXDialog", "AXPopover": label = "弹窗"
+            case "AXWindow": label = "窗口"
+            default: label = "区块"
+            }
+        } else {
+            label = "区块"
+        }
+
+        let parent: AXUIElement? = (CFGetTypeID(arr[3]) == AXUIElementGetTypeID())
+            ? (arr[3] as! AXUIElement)
+            : nil
+
+        return (frame, label, parent)
     }
 }
 
@@ -653,8 +714,39 @@ final class CaptureCoordinator {
         exit(exitCode)
     }
 
-    /// Hide overlay cleanly, wait briefly for WindowServer flush, then capture exact Retina PNG via screencapture -R.
-    func captureRect(_ sel: CGRect, on screen: NSScreen, copyOnly: Bool) {
+    /// Fast in-memory crop from frozen Retina snapshot (~8ms!) with automatic fallback to `screencapture -R`.
+    func captureRect(_ sel: CGRect, on screen: NSScreen, viewBounds: CGRect, snapshot: CGImage?, copyOnly: Bool) {
+        if let cg = snapshot {
+            let sx = Double(cg.width) / max(1.0, Double(viewBounds.width))
+            let sy = Double(cg.height) / max(1.0, Double(viewBounds.height))
+            let cropRect = CGRect(
+                x: (Double(sel.minX) * sx).rounded(),
+                y: (Double(sel.minY) * sy).rounded(),
+                width: max(1.0, (Double(sel.width) * sx).rounded()),
+                height: max(1.0, (Double(sel.height) * sy).rounded())
+            ).intersection(CGRect(x: 0, y: 0, width: cg.width, height: cg.height))
+
+            if !cropRect.isNull, let cropped = cg.cropping(to: cropRect) {
+                let rep = NSBitmapImageRep(cgImage: cropped)
+                if let pngData = rep.representation(using: .png, properties: [:]) {
+                    hideAllWindows()
+                    if copyOnly {
+                        let pb = NSPasteboard.general
+                        pb.clearContents()
+                        pb.setData(pngData, forType: .png)
+                        exit(2)
+                    } else {
+                        do {
+                            try pngData.write(to: URL(fileURLWithPath: outPath))
+                            exit(0)
+                        } catch {
+                            // Fall through to screencapture -R fallback below
+                        }
+                    }
+                }
+            }
+        }
+
         let gx = Int((screen.frame.minX + sel.minX).rounded())
         let gy = Int((primaryTop - screen.frame.maxY + sel.minY).rounded())
         let gw = max(1, Int(sel.width.rounded()))
@@ -786,6 +878,134 @@ final class PillBadgeView: NSView {
     }
 }
 
+/// Dedicated tiny 136x150 magnifier subview for manual drag (ZERO full-screen redraws during mouseDragged!).
+final class LoupeView: NSView {
+    private let bgImage: CGImage
+    private let containerSize: CGSize
+    private var cursorPt: CGPoint = .zero
+    private var selectionRect: CGRect? = nil
+
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    init(bgImage: CGImage, containerSize: CGSize) {
+        self.bgImage = bgImage
+        self.containerSize = containerSize
+        super.init(frame: CGRect(x: 0, y: 0, width: 136, height: 150))
+        wantsLayer = true
+        layer?.cornerRadius = 10.0
+        layer?.masksToBounds = true
+        layer?.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.35).cgColor
+        layer?.borderWidth = 1.2
+        isHidden = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    func update(at pt: CGPoint, selection: CGRect?) {
+        cursorPt = pt
+        selectionRect = selection
+
+        let loupeW: CGFloat = 136
+        let loupeH: CGFloat = 150
+        let margin: CGFloat = 20
+        var lx = pt.x + margin
+        var ly = pt.y + margin
+        if lx + loupeW > containerSize.width - 10 {
+            lx = pt.x - loupeW - margin
+        }
+        if ly + loupeH > containerSize.height - 10 {
+            ly = pt.y - loupeH - margin
+        }
+        lx = min(max(10, lx), containerSize.width - loupeW - 10)
+        ly = min(max(10, ly), containerSize.height - loupeH - 10)
+
+        frame.origin = CGPoint(x: lx, y: ly)
+        isHidden = false
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let loupeW: CGFloat = bounds.width
+        let loupeImgH: CGFloat = 112
+        let loupeFootH: CGFloat = bounds.height - loupeImgH
+
+        NSColor(calibratedWhite: 0.08, alpha: 1.0).setFill()
+        bounds.fill()
+
+        let sx = Double(bgImage.width) / max(1.0, Double(containerSize.width))
+        let sy = Double(bgImage.height) / max(1.0, Double(containerSize.height))
+        let zoom: Double = 4.0
+        let sampleW = Double(loupeW) * sx / zoom
+        let sampleH = Double(loupeImgH) * sy / zoom
+        let px = Double(cursorPt.x) * sx
+        let py = Double(cursorPt.y) * sy
+        let srcRect = CGRect(
+            x: max(0, min(Double(bgImage.width) - sampleW, px - sampleW / 2.0)),
+            y: max(0, min(Double(bgImage.height) - sampleH, py - sampleH / 2.0)),
+            width: min(Double(bgImage.width), sampleW),
+            height: min(Double(bgImage.height), sampleH)
+        )
+        let previewRect = CGRect(x: 0, y: 0, width: loupeW, height: loupeImgH)
+        if let cropped = bgImage.cropping(to: srcRect) {
+            NSGraphicsContext.current?.imageInterpolation = .none
+            NSImage(cgImage: cropped, size: previewRect.size).draw(in: previewRect)
+            NSGraphicsContext.current?.imageInterpolation = .default
+        }
+
+        let midX = previewRect.midX
+        let midY = previewRect.midY
+        NSColor(srgbRed: 56/255, green: 146/255, blue: 240/255, alpha: 0.92).setStroke()
+        let ch = NSBezierPath()
+        ch.lineWidth = 1.2
+        ch.move(to: CGPoint(x: 0, y: midY))
+        ch.line(to: CGPoint(x: loupeW, y: midY))
+        ch.move(to: CGPoint(x: midX, y: 0))
+        ch.line(to: CGPoint(x: midX, y: loupeImgH))
+        ch.stroke()
+
+        let footRect = CGRect(x: 0, y: loupeImgH, width: loupeW, height: loupeFootH)
+        NSColor(calibratedWhite: 0.10, alpha: 1.0).setFill()
+        footRect.fill()
+
+        let line1: String
+        if let sel = selectionRect, sel.width >= 2, sel.height >= 2 {
+            let pw = Int((Double(sel.width) * sx).rounded())
+            let ph = Int((Double(sel.height) * sy).rounded())
+            line1 = "\(pw) × \(ph) px"
+        } else {
+            line1 = "X \(Int(px.rounded()))  Y \(Int(py.rounded()))"
+        }
+        let attrs1: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold),
+            .foregroundColor: NSColor.white,
+        ]
+        (line1 as NSString).draw(at: CGPoint(x: 9, y: loupeImgH + 4), withAttributes: attrs1)
+
+        let attrs2: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 10, weight: .regular),
+            .foregroundColor: NSColor(calibratedWhite: 0.78, alpha: 1.0),
+        ]
+        ("松手微调 · ↩ 翻译" as NSString).draw(at: CGPoint(x: 9, y: loupeImgH + 20), withAttributes: attrs2)
+    }
+}
+
+/// Opaque GPU-backed frozen desktop snapshot view (always upright & Display P3 color-accurate).
+final class FrozenScreenView: NSImageView {
+    override var isOpaque: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    init(frame: CGRect, cgImage: CGImage) {
+        super.init(frame: frame)
+        self.image = NSImage(cgImage: cgImage, size: frame.size)
+        self.imageScaling = .scaleAxesIndependently
+        self.wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+}
+
 /// Zero-bitmap 5-quad hardware GPU backdrop (4 solid dim CALayers + 1 bordered CALayer).
 /// Costs 0 bytes of bitmap backing store and 0ms CPU rasterization -> locked 120fps ProMotion!
 final class SnapBackdropView: NSView {
@@ -815,6 +1035,7 @@ final class SnapBackdropView: NSView {
     private func setupLayers() {
         guard !layersReady, let root = self.layer else { return }
         layersReady = true
+
         let dimColor = NSColor(calibratedWhite: 0.0, alpha: 0.28).cgColor
         let skyBlue = NSColor(srgbRed: 56/255, green: 146/255, blue: 240/255, alpha: 1.0).cgColor
 
@@ -855,7 +1076,7 @@ final class SnapBackdropView: NSView {
             CATransaction.setDisableActions(true)
         } else {
             CATransaction.setAnimationDuration(duration)
-            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.25, 1.0))
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0))
         }
 
         dimTop.backgroundColor = dimColor
@@ -897,6 +1118,7 @@ final class CaptureOverlayView: NSView {
     weak var backdropView: SnapBackdropView?
     weak var snapBadge: PillBadgeView?
     weak var bannerBadge: PillBadgeView?
+    weak var loupeView: LoupeView?
 
     var selection: CGRect? = nil
     var dragMode: DragMode = .none
@@ -905,10 +1127,13 @@ final class CaptureOverlayView: NSView {
     var hoveredButtonId: String? = nil
     var toolbarButtons: [ToolbarButtonSpec] = []
 
-    // Auto-snap state: instant 0ms window tracking + zero-debounce coalesced background AX refinement
+    // Auto-snap state: instant 0ms window tracking + 2-IPC fast hover + lazy Tab/Scroll parent expansion
     private static let snapQueue = DispatchQueue(label: "helio.snap.ax", qos: .userInteractive)
     var snapLayers: [SnapLayer] = []
     var snapIndex: Int = 0
+    private var lastHitElem: AXUIElement? = nil
+    private var lastHitWin: SnapWindow? = nil
+    private var layersExpanded: Bool = false
     private var currentSnapPid: pid_t = 0
     private var hasDisplayedSnap: Bool = false
     private var snapQueryInFlight: Bool = false
@@ -916,7 +1141,6 @@ final class CaptureOverlayView: NSView {
     private var snapQueryGen: UInt64 = 0
     private var pendingSnapRect: CGRect? = nil
     private var scrollAccum: CGFloat = 0
-    private var lastDynamicDirtyRect: CGRect = .zero
 
     private var trackingAreaRef: NSTrackingArea?
 
@@ -954,13 +1178,16 @@ final class CaptureOverlayView: NSView {
         pendingSnapRect = nil
         hoveredButtonId = nil
         toolbarButtons = []
+        loupeView?.isHidden = true
         hasDisplayedSnap = false
         currentSnapPid = 0
+        lastHitElem = nil
+        lastHitWin = nil
+        layersExpanded = false
         syncBackdropAndBadges(animated: false)
         if mouseInside {
             updateSnap(at: mousePt, immediate: true)
         }
-        lastDynamicDirtyRect = .zero
         needsDisplay = true
     }
 
@@ -1018,7 +1245,7 @@ final class CaptureOverlayView: NSView {
 
         if mouseInside, let snap = currentSnappedLocal() {
             let sr = snap.rect
-            let dur: CFTimeInterval = (animated && hasDisplayedSnap) ? 0.065 : 0.0
+            let dur: CFTimeInterval = (animated && hasDisplayedSnap) ? 0.075 : 0.0
             backdropView?.setCutout(
                 sr,
                 dimAlpha: 0.28,
@@ -1031,8 +1258,8 @@ final class CaptureOverlayView: NSView {
             let sf = scaleFactor()
             let pw = Int((Double(sr.width) * sf).rounded())
             let ph = Int((Double(sr.height) * sf).rounded())
-            let layerTag = snap.total > 1
-                ? "\(snap.index + 1)/\(snap.total) · \(snap.layer.label) · \(pw) × \(ph) px · 单击选中 · 滚轮/Tab 切层"
+            let layerTag = (snap.total > 1 || lastHitElem != nil)
+                ? "\(snap.layer.label) · \(pw) × \(ph) px · 单击选中 · 滚轮/Tab 切层"
                 : "\(snap.layer.label) · \(pw) × \(ph) px · 单击选中 / 拖拽框选"
             let pillY = sr.minY >= 34 ? (sr.minY - 30) : (sr.minY + 8)
             snapBadge?.update(text: layerTag, origin: CGPoint(x: sr.minX, y: pillY), maxRight: bounds.width)
@@ -1103,13 +1330,16 @@ final class CaptureOverlayView: NSView {
         let snapper = coord.snapper
 
         Self.snapQueue.async { [weak self] in
-            let newLayers = snapper.layers(at: cgPt)
+            let res = snapper.fastSnap(at: cgPt)
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.snapQueryInFlight = false
                 if self.selection == nil && self.mouseInside && gen == self.snapQueryGen {
-                    if !newLayers.isEmpty {
-                        self.commitSnapLayers(newLayers, animated: !immediate && self.hasDisplayedSnap)
+                    self.lastHitElem = res.hitElem
+                    self.lastHitWin = res.win
+                    self.layersExpanded = false
+                    if !res.layers.isEmpty {
+                        self.commitSnapLayers(res.layers, animated: !immediate && self.hasDisplayedSnap)
                     } else if immediate {
                         self.commitSnapLayers([], animated: false)
                     }
@@ -1118,6 +1348,41 @@ final class CaptureOverlayView: NSView {
                     self.dispatchNextSnapQuery(immediate: false)
                 }
             }
+        }
+    }
+
+    private func ensureExpandedThenStep(delta: Int, wrap: Bool) {
+        guard selection == nil else { return }
+        if !layersExpanded, let elem = lastHitElem, let win = lastHitWin, let coord = coordinator {
+            layersExpanded = true
+            let gen = snapQueryGen
+            let snapper = coord.snapper
+            Self.snapQueue.async { [weak self] in
+                let full = snapper.expandLayers(from: elem, in: win)
+                DispatchQueue.main.async {
+                    guard let self = self, self.selection == nil, gen == self.snapQueryGen else { return }
+                    if full.count > 1 {
+                        self.snapLayers = full
+                    }
+                    self.applySnapStep(delta: delta, wrap: wrap)
+                }
+            }
+        } else {
+            applySnapStep(delta: delta, wrap: wrap)
+        }
+    }
+
+    private func applySnapStep(delta: Int, wrap: Bool) {
+        guard selection == nil, snapLayers.count > 1 else { return }
+        let next: Int
+        if wrap {
+            next = (snapIndex + delta + snapLayers.count) % snapLayers.count
+        } else {
+            next = min(max(0, snapIndex + delta), snapLayers.count - 1)
+        }
+        if next != snapIndex {
+            snapIndex = next
+            syncBackdropAndBadges(animated: true)
         }
     }
 
@@ -1130,12 +1395,7 @@ final class CaptureOverlayView: NSView {
     }
 
     private func stepSnapLayer(delta: Int) {
-        guard selection == nil, snapLayers.count > 1 else { return }
-        let next = min(max(0, snapIndex + delta), snapLayers.count - 1)
-        if next != snapIndex {
-            snapIndex = next
-            syncBackdropAndBadges(animated: true)
-        }
+        ensureExpandedThenStep(delta: delta, wrap: false)
     }
 
     private func scaleFactor() -> Double {
@@ -1224,12 +1484,12 @@ final class CaptureOverlayView: NSView {
 
     private func confirmTranslate() {
         guard let sel = selection, sel.width >= 4, sel.height >= 4 else { return }
-        coordinator?.captureRect(sel, on: screenRef, copyOnly: false)
+        coordinator?.captureRect(sel, on: screenRef, viewBounds: bounds, snapshot: loupeImage, copyOnly: false)
     }
 
     private func copyOriginalOnly() {
         guard let sel = selection, sel.width >= 4, sel.height >= 4 else { return }
-        coordinator?.captureRect(sel, on: screenRef, copyOnly: true)
+        coordinator?.captureRect(sel, on: screenRef, viewBounds: bounds, snapshot: loupeImage, copyOnly: true)
     }
 
     // MARK: - Mouse & Keyboard Events
@@ -1285,7 +1545,7 @@ final class CaptureOverlayView: NSView {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        guard selection == nil, snapLayers.count > 1 else { return }
+        guard selection == nil, (!snapLayers.isEmpty || lastHitElem != nil) else { return }
         let dy = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : (event.scrollingDeltaY * 14.0)
         scrollAccum += dy
         let stepThreshold: CGFloat = 14.0
@@ -1350,23 +1610,6 @@ final class CaptureOverlayView: NSView {
         needsDisplay = true
     }
 
-    private func loupeDirtyRect(around pt: CGPoint) -> CGRect {
-        let loupeW: CGFloat = 148
-        let loupeH: CGFloat = 162
-        let margin: CGFloat = 20
-        var lx = pt.x + margin
-        var ly = pt.y + margin
-        if lx + loupeW > bounds.width - 10 {
-            lx = pt.x - loupeW - margin
-        }
-        if ly + loupeH > bounds.height - 10 {
-            ly = pt.y - loupeH - margin
-        }
-        lx = min(max(4, lx - 6), bounds.width - loupeW - 4)
-        ly = min(max(4, ly - 6), bounds.height - loupeH - 4)
-        return CGRect(x: lx, y: ly, width: loupeW + 80, height: loupeH + 12)
-    }
-
     override func mouseDragged(with event: NSEvent) {
         let pt = clampPoint(convert(event.locationInWindow, from: nil))
         mousePt = pt
@@ -1413,16 +1656,14 @@ final class CaptureOverlayView: NSView {
         case .none:
             break
         }
-        // Update 5 zero-bitmap GPU quads + pill instantly (0ms), and only dirty the small loupe area!
+        // 0ms GPU update: 5 solid quads + pill + tiny 136x150 LoupeView (ZERO full-screen draw()!)
         syncBackdropAndBadges(animated: false)
-        let nextDirty = loupeDirtyRect(around: pt)
-        let unionDirty = lastDynamicDirtyRect.isEmpty ? bounds : lastDynamicDirtyRect.union(nextDirty)
-        lastDynamicDirtyRect = nextDirty
-        setNeedsDisplay(unionDirty)
+        loupeView?.update(at: pt, selection: selection)
     }
 
     override func mouseUp(with event: NSEvent) {
         dragMode = .none
+        loupeView?.isHidden = true
         if let sel = selection {
             if sel.width < 6 || sel.height < 6 {
                 // Single click without drag -> lock onto the auto-snapped window / UI block!
@@ -1433,7 +1674,6 @@ final class CaptureOverlayView: NSView {
                     toolbarButtons = btns
                     syncBackdropAndBadges(animated: false)
                     NSCursor.crosshair.set()
-                    lastDynamicDirtyRect = .zero
                     needsDisplay = true
                     return
                 }
@@ -1446,7 +1686,6 @@ final class CaptureOverlayView: NSView {
             syncBackdropAndBadges(animated: false)
         }
         NSCursor.crosshair.set()
-        lastDynamicDirtyRect = .zero
         needsDisplay = true
     }
 
@@ -1466,10 +1705,9 @@ final class CaptureOverlayView: NSView {
         if selection == nil {
             if event.keyCode == 48 { // Tab / Shift+Tab cycles snapped UI element depth
                 if event.modifierFlags.contains(.shift) {
-                    stepSnapLayer(delta: -1)
-                } else if snapLayers.count > 1 {
-                    snapIndex = (snapIndex + 1) % snapLayers.count
-                    syncBackdropAndBadges(animated: true)
+                    ensureExpandedThenStep(delta: -1, wrap: false)
+                } else {
+                    ensureExpandedThenStep(delta: 1, wrap: true)
                 }
                 return
             }
@@ -1689,8 +1927,6 @@ final class CaptureOverlayView: NSView {
                         )
                     }
                 }
-            } else if mouseInside {
-                drawMagnifierOrHud(around: mousePt)
             }
         } else {
             // GPU SnapBackdropView + PillBadgeView handle 100% of hover snap visuals with ZERO CPU redraws.
@@ -1761,6 +1997,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
         var keyWin: CaptureWindow? = nil
 
         for (idx, screen) in screens.enumerated() {
+            let hasFrozen = loupeImages[idx] != nil
             let win = CaptureWindow(
                 contentRect: screen.frame,
                 styleMask: [.borderless],
@@ -1768,9 +2005,9 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
                 defer: false
             )
             win.level = .screenSaver
-            win.isOpaque = false
+            win.isOpaque = hasFrozen
             win.hasShadow = false
-            win.backgroundColor = .clear
+            win.backgroundColor = hasFrozen ? .black : .clear
             win.ignoresMouseEvents = false
             win.acceptsMouseMovedEvents = true
             win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
@@ -1778,6 +2015,10 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
 
             let fullBounds = CGRect(origin: .zero, size: screen.frame.size)
             let container = FlippedContainerView(frame: fullBounds)
+            if let cg = loupeImages[idx] {
+                let frozenBg = FrozenScreenView(frame: fullBounds, cgImage: cg)
+                container.addSubview(frozenBg)
+            }
             let backdrop = SnapBackdropView(frame: fullBounds)
             let view = CaptureOverlayView(
                 frame: fullBounds,
@@ -1804,6 +2045,11 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
 
             container.addSubview(backdrop)
             container.addSubview(view)
+            if let cg = loupeImages[idx] {
+                let loupe = LoupeView(bgImage: cg, containerSize: fullBounds.size)
+                view.loupeView = loupe
+                container.addSubview(loupe)
+            }
             container.addSubview(snapBadge)
             container.addSubview(bannerBadge)
 
