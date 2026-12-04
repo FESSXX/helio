@@ -1561,6 +1561,15 @@ pub enum CaptureOutcome {
 /// if Screen Recording isn't granted yet (e.g. right after an ad-hoc rebuild), immediately uses
 /// Apple's privileged `screencapture -i -x` so real app windows & in-place OCR ALWAYS work!
 pub fn capture_region_png() -> Result<CaptureOutcome, String> {
+    struct CaptureBadgeSuppressGuard;
+    impl Drop for CaptureBadgeSuppressGuard {
+        fn drop(&mut self) {
+            crate::selection_badge::set_capture_suppressed(false);
+        }
+    }
+    crate::selection_badge::set_capture_suppressed(true);
+    let _badge_guard = CaptureBadgeSuppressGuard;
+
     hide_windows_for_capture_async();
     // Wait briefly so macOS WindowServer removes Helio's own window before capture.
     thread::sleep(Duration::from_millis(140));

@@ -1518,6 +1518,7 @@ final class CaptureOverlayView: NSView {
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
     override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     init(frame: CGRect, screen: NSScreen, loupeImage: CGImage?, coordinator: CaptureCoordinator) {
         self.screenRef = screen
@@ -1559,7 +1560,7 @@ final class CaptureOverlayView: NSView {
             stopDisplayLink()
             return
         }
-        guard !isActivelyDragging() else { return }
+        guard case .none = dragMode else { return }
         let global = NSEvent.mouseLocation
         guard win.frame.contains(global) else { return }
         let winPt = win.convertPoint(fromScreen: global)
@@ -1976,6 +1977,7 @@ final class CaptureOverlayView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         window?.makeKeyAndOrderFront(nil)
+        window?.makeFirstResponder(self)
         let pt = clampPoint(convert(event.locationInWindow, from: nil))
         mousePt = pt
         mouseInside = true
@@ -2485,13 +2487,15 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
                 backing: .buffered,
                 defer: false
             )
-            win.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1)
+            win.level = .screenSaver
             win.isOpaque = hasFrozen
             win.hasShadow = false
             win.hidesOnDeactivate = false
+            win.becomesKeyOnlyIfNeeded = false
             win.isReleasedWhenClosed = false
             win.animationBehavior = .none
-            win.backgroundColor = .clear
+            // Never leave an un-frozen fallback window at alpha=0.0, which WindowServer treats as click-through!
+            win.backgroundColor = hasFrozen ? .clear : NSColor(calibratedWhite: 0.0, alpha: 0.002)
             win.ignoresMouseEvents = false
             win.acceptsMouseMovedEvents = true
             win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]

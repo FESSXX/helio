@@ -16,11 +16,47 @@
 //!    cursor for top-to-bottom drags and above cursor otherwise, with automatic screen-edge flipping.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::app::SharedBridge;
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
+static CAPTURE_SUPPRESSED: AtomicBool = AtomicBool::new(false);
+static CAPTURE_SUPPRESS_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Returns true while an interactive screenshot capture overlay is active (or within its brief
+/// post-capture cooldown) so cross-app drag-to-select NEVER interferes with dragging a capture box.
+pub fn is_capture_suppressed() -> bool {
+    CAPTURE_SUPPRESSED.load(Ordering::SeqCst)
+        || now_epoch_ms() < CAPTURE_SUPPRESS_UNTIL_MS.load(Ordering::SeqCst)
+}
+
+/// Mute cross-app selection monitoring during screenshot capture.
+/// Without this, dragging a screenshot region over a non-activating overlay above a browser leaves
+/// the browser as `frontmostApplication`, causing `LeftMouseUp` to fire synthetic `⌘C` right into
+/// `helio-vision` (aborting capture as "copy only") or pop the floating badge over the toolbar!
+pub fn set_capture_suppressed(suppressed: bool) {
+    if suppressed {
+        CAPTURE_SUPPRESSED.store(true, Ordering::SeqCst);
+        #[cfg(target_os = "macos")]
+        if let Ok(slot) = HIDE_CB_SLOT.lock() {
+            if let Some(cb) = *slot {
+                dispatch_on_main(cb);
+            }
+        }
+    } else {
+        CAPTURE_SUPPRESS_UNTIL_MS.store(now_epoch_ms().saturating_add(320), Ordering::SeqCst);
+        CAPTURE_SUPPRESSED.store(false, Ordering::SeqCst);
+    }
+}
 
 #[cfg(target_os = "macos")]
 static HIDE_CB_SLOT: std::sync::Mutex<Option<extern "C" fn(*mut std::ffi::c_void)>> =
@@ -249,7 +285,10 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
-        if SHOW_GEN.load(Ordering::SeqCst) != seq || !ENABLED.load(Ordering::Relaxed) {
+        if SHOW_GEN.load(Ordering::SeqCst) != seq
+            || !ENABLED.load(Ordering::Relaxed)
+            || is_capture_suppressed()
+        {
             return;
         }
         MAIN_HANDLES.with(|cell| {
@@ -463,7 +502,15 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
                 if crate::macos::should_auto_dismiss_compact() {
                     crate::macos::hide_windows_to_background();
                 }
-                if !ENABLED.load(Ordering::Relaxed) {
+                if !ENABLED.load(Ordering::Relaxed) || is_capture_suppressed() {
+                    if let Ok(mut st) = GESTURE.lock() {
+                        st.down_at = None;
+                        st.down_was_chrome = false;
+                        st.down_is_beam = false;
+                        st.drag_saw_beam = false;
+                        st.drag_events = 0;
+                        st.down_win_frame = None;
+                    }
                     return;
                 }
                 let loc = NSEvent::mouseLocation();
@@ -491,6 +538,9 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
                 }
             }
             NSEventType::LeftMouseDragged => {
+                if is_capture_suppressed() {
+                    return;
+                }
                 if let Ok(mut st) = GESTURE.lock() {
                     if st.down_at.is_some() {
                         st.drag_events = st.drag_events.saturating_add(1);
@@ -514,7 +564,15 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
                 }
             }
             NSEventType::LeftMouseUp => {
-                if !ENABLED.load(Ordering::Relaxed) {
+                if !ENABLED.load(Ordering::Relaxed) || is_capture_suppressed() {
+                    if let Ok(mut st) = GESTURE.lock() {
+                        st.down_at = None;
+                        st.down_was_chrome = false;
+                        st.down_is_beam = false;
+                        st.drag_saw_beam = false;
+                        st.drag_events = 0;
+                        st.down_win_frame = None;
+                    }
                     return;
                 }
                 let loc = NSEvent::mouseLocation();
@@ -588,7 +646,10 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
                     if is_multi_click {
                         thread::sleep(Duration::from_millis(50));
                     }
-                    if SHOW_GEN.load(Ordering::SeqCst) != seq || !ENABLED.load(Ordering::Relaxed) {
+                    if SHOW_GEN.load(Ordering::SeqCst) != seq
+                        || !ENABLED.load(Ordering::Relaxed)
+                        || is_capture_suppressed()
+                    {
                         return;
                     }
 
@@ -650,6 +711,7 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
                             // control or empty input, pointer had an I-Beam cue (or is a browser),
                             // AND Edit -> Copy is actually enabled — then verify we got real text!
                             let eligible = !skip_fallback
+                                && !is_capture_suppressed()
                                 && (has_text_cue || is_browser)
                                 && (is_drag || is_multi_click)
                                 && is_edit_copy_menu_enabled();
@@ -667,7 +729,10 @@ pub fn init(bridge: Arc<SharedBridge>, enabled: bool) {
                     let Some(text) = confirmed_text else {
                         return;
                     };
-                    if SHOW_GEN.load(Ordering::SeqCst) != seq || !ENABLED.load(Ordering::Relaxed) {
+                    if SHOW_GEN.load(Ordering::SeqCst) != seq
+                        || !ENABLED.load(Ordering::Relaxed)
+                        || is_capture_suppressed()
+                    {
                         return;
                     }
 
@@ -1293,5 +1358,28 @@ fn read_ax_selection_with_bounds() -> AxSelection {
         AxSelection::UnsupportedOrNonText {
             skip_fallback: is_any_editable,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_suppression_stays_active_during_and_briefly_after_capture() {
+        CAPTURE_SUPPRESS_UNTIL_MS.store(0, Ordering::SeqCst);
+        CAPTURE_SUPPRESSED.store(false, Ordering::SeqCst);
+        assert!(!is_capture_suppressed());
+
+        set_capture_suppressed(true);
+        assert!(is_capture_suppressed());
+
+        // Releasing suppression keeps a brief post-capture cooldown so trailing mouseUp never leaks.
+        set_capture_suppressed(false);
+        assert!(is_capture_suppressed());
+
+        // Clearing cooldown restores normal selection badge operation.
+        CAPTURE_SUPPRESS_UNTIL_MS.store(0, Ordering::SeqCst);
+        assert!(!is_capture_suppressed());
     }
 }
